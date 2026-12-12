@@ -1164,7 +1164,7 @@ impl RedisServer {
         // Cleanup on disconnect: remove this connection from all channels
         {
             let mut map = self.pubsub_channels.write().unwrap();
-            for (_chan, vec) in map.iter_mut() {
+            for vec in map.values_mut() {
                 if let Some(pos) = vec.iter().position(|(id, _)| *id == conn_id) {
                     vec.swap_remove(pos);
                 }
