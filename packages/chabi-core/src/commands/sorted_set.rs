@@ -544,12 +544,10 @@ impl CommandHandler for ZRangeCommand {
                 "WITHSCORES" => withscores = true,
                 "REV" => rev = true,
                 "BYSCORE" => byscore = true,
-                "LIMIT" => {
-                    if i + 2 < args.len() {
-                        limit_offset = extract_string(&args[i + 1]).and_then(|s| s.parse().ok());
-                        limit_count = extract_string(&args[i + 2]).and_then(|s| s.parse().ok());
-                        i += 2;
-                    }
+                "LIMIT" if i + 2 < args.len() => {
+                    limit_offset = extract_string(&args[i + 1]).and_then(|s| s.parse().ok());
+                    limit_count = extract_string(&args[i + 2]).and_then(|s| s.parse().ok());
+                    i += 2;
                 }
                 _ => {}
             }
@@ -703,12 +701,10 @@ impl CommandHandler for ZRangeByScoreCommand {
             };
             match flag.as_str() {
                 "WITHSCORES" => withscores = true,
-                "LIMIT" => {
-                    if i + 2 < args.len() {
-                        limit_offset = extract_string(&args[i + 1]).and_then(|s| s.parse().ok());
-                        limit_count = extract_string(&args[i + 2]).and_then(|s| s.parse().ok());
-                        i += 2;
-                    }
+                "LIMIT" if i + 2 < args.len() => {
+                    limit_offset = extract_string(&args[i + 1]).and_then(|s| s.parse().ok());
+                    limit_count = extract_string(&args[i + 2]).and_then(|s| s.parse().ok());
+                    i += 2;
                 }
                 _ => {}
             }
@@ -790,12 +786,10 @@ impl CommandHandler for ZRevRangeByScoreCommand {
             };
             match flag.as_str() {
                 "WITHSCORES" => withscores = true,
-                "LIMIT" => {
-                    if i + 2 < args.len() {
-                        limit_offset = extract_string(&args[i + 1]).and_then(|s| s.parse().ok());
-                        limit_count = extract_string(&args[i + 2]).and_then(|s| s.parse().ok());
-                        i += 2;
-                    }
+                "LIMIT" if i + 2 < args.len() => {
+                    limit_offset = extract_string(&args[i + 1]).and_then(|s| s.parse().ok());
+                    limit_count = extract_string(&args[i + 2]).and_then(|s| s.parse().ok());
+                    i += 2;
                 }
                 _ => {}
             }
