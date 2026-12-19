@@ -92,6 +92,25 @@ impl DataStore {
         expired
     }
 
+    /// Deletes whichever of `keys` have expired and returns them.
+    pub async fn expire_many(&self, keys: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        let expired: Vec<Vec<u8>> = {
+            let exps = self.expirations.read().await;
+            if exps.is_empty() {
+                return Vec::new();
+            }
+            let now = Instant::now();
+            keys.iter()
+                .filter(|k| matches!(exps.get(k.as_slice()), Some(d) if *d <= now))
+                .cloned()
+                .collect()
+        };
+        for key in &expired {
+            self.remove_key(key).await;
+        }
+        expired
+    }
+
     /// Returns up to `limit` keys whose TTL has passed, without removing them.
     pub async fn collect_expired(&self, limit: usize) -> Vec<Vec<u8>> {
         let now = Instant::now();
@@ -107,23 +126,35 @@ impl DataStore {
 
     /// Removes `key` from every type store except `keep`. The TTL is left alone.
     pub async fn remove_except(&self, key: &[u8], keep: KeyType) {
+        self.remove_except_many(&[key], keep).await;
+    }
+
+    /// Like `remove_except` for several keys, taking each store's lock once.
+    pub async fn remove_except_many<K: AsRef<[u8]>>(&self, keys: &[K], keep: KeyType) {
+        fn drop_keys<V, K: AsRef<[u8]>>(map: &mut HashMap<Vec<u8>, V>, keys: &[K]) {
+            if !map.is_empty() {
+                for key in keys {
+                    map.remove(key.as_ref());
+                }
+            }
+        }
         if keep != KeyType::String {
-            self.strings.write().await.remove(key);
+            drop_keys(&mut *self.strings.write().await, keys);
         }
         if keep != KeyType::List {
-            self.lists.write().await.remove(key);
+            drop_keys(&mut *self.lists.write().await, keys);
         }
         if keep != KeyType::Set {
-            self.sets.write().await.remove(key);
+            drop_keys(&mut *self.sets.write().await, keys);
         }
         if keep != KeyType::Hash {
-            self.hashes.write().await.remove(key);
+            drop_keys(&mut *self.hashes.write().await, keys);
         }
         if keep != KeyType::ZSet {
-            self.sorted_sets.write().await.remove(key);
+            drop_keys(&mut *self.sorted_sets.write().await, keys);
         }
         if keep != KeyType::Hll {
-            self.hll.write().await.remove(key);
+            drop_keys(&mut *self.hll.write().await, keys);
         }
     }
 
@@ -562,5 +593,38 @@ mod tests {
         assert!(store.strings.read().await.is_empty());
         assert!(store.hll.read().await.is_empty());
         assert!(store.expirations.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_expire_many_and_remove_except_many() {
+        let store = DataStore::new();
+        store.strings.write().await.insert(k("a"), k("1"));
+        store.strings.write().await.insert(k("b"), k("2"));
+        store
+            .lists
+            .write()
+            .await
+            .insert(k("c"), vec![k("x")].into());
+        store
+            .expirations
+            .write()
+            .await
+            .insert(k("a"), Instant::now() - Duration::from_secs(1));
+        store
+            .expirations
+            .write()
+            .await
+            .insert(k("b"), Instant::now() + Duration::from_secs(100));
+
+        let expired = store.expire_many(&[k("a"), k("b"), k("c")]).await;
+        assert_eq!(expired, vec![k("a")]);
+        assert!(!store.strings.read().await.contains_key(b"a".as_slice()));
+        assert!(store.strings.read().await.contains_key(b"b".as_slice()));
+
+        store
+            .remove_except_many(&[k("b"), k("c")], KeyType::String)
+            .await;
+        assert!(store.strings.read().await.contains_key(b"b".as_slice()));
+        assert!(store.lists.read().await.is_empty());
     }
 }

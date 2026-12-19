@@ -1345,9 +1345,11 @@ impl RedisServer {
         let store = &self.databases[db];
 
         let keys = spec.keys.keys(&args);
-        for key in &keys {
-            if store.expire_if_needed(key).await {
-                self.watches.lock().unwrap().touch(db, key);
+        let expired = store.expire_many(&keys).await;
+        if !expired.is_empty() {
+            let watches = self.watches.lock().unwrap();
+            for key in &expired {
+                watches.touch(db, key);
             }
         }
 

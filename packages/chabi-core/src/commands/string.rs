@@ -670,13 +670,14 @@ impl CommandHandler for MSetCommand {
             };
             pairs.push((key, value));
         }
-        for (key, _) in &pairs {
-            self.store.remove_except(key, KeyType::String).await;
-        }
+        let keys: Vec<&[u8]> = pairs.iter().map(|(k, _)| k.as_slice()).collect();
+        self.store.remove_except_many(&keys, KeyType::String).await;
         {
             let mut exps = self.store.expirations.write().await;
-            for (key, _) in &pairs {
-                exps.remove(key);
+            if !exps.is_empty() {
+                for key in &keys {
+                    exps.remove(*key);
+                }
             }
         }
         let mut store = self.store.strings.write().await;
