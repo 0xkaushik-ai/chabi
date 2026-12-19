@@ -4,6 +4,7 @@ SHELL := /bin/bash
 # Default ports (can be overridden)
 REDIS_PORT ?= 6379
 HTTP_PORT ?= 8080
+HTTP_SNAPSHOT_TOKEN ?= local-test-token
 
 all: build
 
@@ -30,7 +31,7 @@ test: tester
 
 tester:
 	@set -e; \
-	REDIS_PORT=$(REDIS_PORT) HTTP_PORT=$(HTTP_PORT) cargo run -p chabi-server & \
+	HTTP_SNAPSHOT_TOKEN=$(HTTP_SNAPSHOT_TOKEN) REDIS_PORT=$(REDIS_PORT) HTTP_PORT=$(HTTP_PORT) cargo run -p chabi-server & \
 	SERVER_PID=$$!; \
 	echo "Starting chabi-server (pid=$$SERVER_PID) on ports $$REDIS_PORT/$$HTTP_PORT..."; \
 	for i in `seq 1 50`; do \
@@ -41,7 +42,7 @@ tester:
 	  (echo > /dev/tcp/127.0.0.1/$$HTTP_PORT) >/dev/null 2>&1 && break; \
 	  sleep 0.2; \
 	done; \
-	cargo run -p chabi-tester; \
+	HTTP_SNAPSHOT_TOKEN=$(HTTP_SNAPSHOT_TOKEN) cargo run -p chabi-tester; \
 	STATUS=$$?; \
 	kill $$SERVER_PID || true; \
 	wait $$SERVER_PID || true; \

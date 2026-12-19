@@ -54,7 +54,11 @@ async fn test_health_check(client: &Client, base_url: &str) -> TestResult {
 async fn test_snapshot_endpoint(client: &Client, base_url: &str) -> TestResult {
     debug!("Running snapshot endpoint test");
     let url = format!("{}/snapshot", base_url);
-    match client.get(&url).send().await {
+    let mut request = client.get(&url);
+    if let Ok(token) = std::env::var("HTTP_SNAPSHOT_TOKEN") {
+        request = request.bearer_auth(token);
+    }
+    match request.send().await {
         Ok(response) => {
             if !response.status().is_success() {
                 return TestResult {
@@ -69,13 +73,8 @@ async fn test_snapshot_endpoint(client: &Client, base_url: &str) -> TestResult {
                     // Response is keyed by DB index: {"0": {"strings": ..., ...}, ...}
                     // Validate that DB 0 exists and contains the required snapshot keys
                     let db0 = json.as_object().and_then(|o| o.get("0"));
-                    let required_keys = [
-                        "strings",
-                        "lists",
-                        "sets",
-                        "hashes",
-                        "expirations_epoch_secs",
-                    ];
+                    let required_keys =
+                        ["strings", "lists", "sets", "hashes", "expirations_epoch_ms"];
                     let missing: Vec<&str> = match db0 {
                         Some(db0_val) => required_keys
                             .iter()
@@ -112,6 +111,7 @@ async fn test_snapshot_endpoint(client: &Client, base_url: &str) -> TestResult {
             name: "Snapshot Endpoint".to_string(),
             protocol: "HTTP".to_string(),
             success: false,
+
             message: Some(e.to_string()),
         },
     }
