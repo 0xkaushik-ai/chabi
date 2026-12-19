@@ -1,37 +1,42 @@
+use chabi_core::commands::pubsub::{PubSubRegistry, SharedPubSub, Subscriber};
 use chabi_core::commands::sorted_set::SortedSet;
-use chabi_core::commands::CommandHandler;
+use chabi_core::commands::spec::{command_spec, CommandSpec};
+use chabi_core::commands::{arg_bytes, CommandHandler, WRONGTYPE};
 use chabi_core::resp::{RespParser, RespValue};
 use chabi_core::storage::{DataStore, Snapshot};
 use chabi_core::Result;
 use chabi_core::RwLock;
-use futures::{SinkExt, StreamExt};
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use futures::{Sink, SinkExt, StreamExt};
+use redb::{
+    Database, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, TableError,
+};
+use serde::de::DeserializeOwned;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::time::sleep;
 use tokio_util::codec::Framed;
 
-// Simplify complex pubsub channel type
-type PubSubChannels =
-    std::sync::RwLock<HashMap<String, Vec<(usize, mpsc::Sender<(String, String)>)>>>;
-
 type BoxedError = Box<dyn std::error::Error + Send + Sync>;
+type Registry = Arc<HashMap<String, Box<dyn CommandHandler + Send + Sync>>>;
 
 static NEXT_CONN_ID: AtomicUsize = AtomicUsize::new(1);
 
 pub const NUM_DBS: usize = 16;
+const PUBSUB_QUEUE_LEN: usize = 4096;
+const EXPIRE_CYCLE: Duration = Duration::from_secs(1);
+const EXPIRE_BATCH: usize = 1000;
 
 /// Build a command registry bound to the given DataStore and PubSub channels.
 /// SELECT and FLUSHALL are NOT included — they are handled specially in dispatch.
 fn build_command_registry(
     store: &DataStore,
-    pubsub: &Arc<PubSubChannels>,
+    pubsub: &SharedPubSub,
 ) -> HashMap<String, Box<dyn CommandHandler + Send + Sync>> {
     let mut reg = HashMap::new();
 
@@ -567,10 +572,143 @@ fn build_command_registry(
     reg
 }
 
+fn ok() -> RespValue {
+    RespValue::SimpleString("OK".to_string())
+}
+
+fn err(msg: impl Into<String>) -> RespValue {
+    RespValue::Error(msg.into())
+}
+
+fn unknown_command(name: &str) -> RespValue {
+    err(format!("ERR unknown command '{}'", name))
+}
+
+fn wrong_args(name: &str) -> RespValue {
+    err(format!(
+        "ERR wrong number of arguments for '{}' command",
+        name.to_lowercase()
+    ))
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn subscription_reply(kind: &str, target: Option<Vec<u8>>, count: usize) -> RespValue {
+    RespValue::Array(Some(vec![
+        RespValue::BulkString(Some(kind.as_bytes().to_vec())),
+        RespValue::BulkString(target),
+        RespValue::Integer(count as i64),
+    ]))
+}
+
+async fn write_replies<S>(sink: &mut S, replies: Vec<RespValue>) -> bool
+where
+    S: Sink<RespValue> + Unpin,
+{
+    for reply in replies {
+        if sink.feed(reply).await.is_err() {
+            return false;
+        }
+    }
+    sink.flush().await.is_ok()
+}
+
+/// (connection id, flag set when a watched key changes)
+type Watcher = (usize, Arc<AtomicBool>);
+
+/// Keys watched by connections, so writes can invalidate their transactions.
+#[derive(Default)]
+struct Watches {
+    keys: HashMap<(usize, Vec<u8>), Vec<Watcher>>,
+}
+
+impl Watches {
+    fn add(&mut self, db: usize, key: Vec<u8>, conn_id: usize, dirty: &Arc<AtomicBool>) {
+        let watchers = self.keys.entry((db, key)).or_default();
+        if !watchers.iter().any(|(id, _)| *id == conn_id) {
+            watchers.push((conn_id, Arc::clone(dirty)));
+        }
+    }
+
+    fn remove(&mut self, conn_id: usize, watched: &[(usize, Vec<u8>)]) {
+        for key in watched {
+            if let Some(watchers) = self.keys.get_mut(key) {
+                watchers.retain(|(id, _)| *id != conn_id);
+                if watchers.is_empty() {
+                    self.keys.remove(key);
+                }
+            }
+        }
+    }
+
+    fn touch(&self, db: usize, key: &[u8]) {
+        if self.keys.is_empty() {
+            return;
+        }
+        if let Some(watchers) = self.keys.get(&(db, key.to_vec())) {
+            for (_, dirty) in watchers {
+                dirty.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn touch_db(&self, db: Option<usize>) {
+        for ((watched_db, _), watchers) in &self.keys {
+            if db.is_none_or(|d| d == *watched_db) {
+                for (_, dirty) in watchers {
+                    dirty.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+}
+
+struct Conn {
+    id: usize,
+    db: usize,
+    authenticated: bool,
+    multi: Option<Vec<(String, Vec<RespValue>)>>,
+    multi_failed: bool,
+    watched: Vec<(usize, Vec<u8>)>,
+    dirty: Arc<AtomicBool>,
+    channels: HashSet<Vec<u8>>,
+    patterns: HashSet<Vec<u8>>,
+    subscriber: Subscriber,
+}
+
+impl Conn {
+    fn subscriptions(&self) -> usize {
+        self.channels.len() + self.patterns.len()
+    }
+}
+
+fn select(conn: &mut Conn, args: &[RespValue]) -> RespValue {
+    if args.len() != 1 {
+        return wrong_args("select");
+    }
+    let idx = arg_bytes(&args[0])
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|s| s.parse::<usize>().ok());
+    match idx {
+        Some(idx) if idx < NUM_DBS => {
+            conn.db = idx;
+            ok()
+        }
+        _ => err("ERR DB index is out of range"),
+    }
+}
+
+#[derive(Clone)]
 pub struct RedisServer {
     databases: [DataStore; NUM_DBS],
-    registries: [Arc<HashMap<String, Box<dyn CommandHandler + Send + Sync>>>; NUM_DBS],
-    pubsub_channels: Arc<PubSubChannels>,
+    registries: [Registry; NUM_DBS],
+    pubsub: SharedPubSub,
+    /// Writes and transactions take this exclusively; reads share it.
+    keyspace: Arc<RwLock<()>>,
+    watches: Arc<Mutex<Watches>>,
+    requirepass: Option<Arc<Vec<u8>>>,
     snapshot_dir: Arc<RwLock<Option<String>>>,
     total_connections_served: Arc<AtomicUsize>,
     total_commands_processed: Arc<AtomicUsize>,
@@ -579,24 +717,30 @@ pub struct RedisServer {
 
 impl RedisServer {
     pub fn new() -> Self {
-        let snapshot_dir: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
-        let pubsub_channels: Arc<PubSubChannels> = Arc::new(std::sync::RwLock::new(HashMap::new()));
-
+        let pubsub: SharedPubSub = Arc::new(std::sync::RwLock::new(PubSubRegistry::default()));
         let databases: [DataStore; NUM_DBS] = std::array::from_fn(|_| DataStore::new());
-        let registries: [Arc<HashMap<String, Box<dyn CommandHandler + Send + Sync>>>; NUM_DBS] =
-            std::array::from_fn(|i| {
-                Arc::new(build_command_registry(&databases[i], &pubsub_channels))
-            });
+        let registries: [Registry; NUM_DBS] =
+            std::array::from_fn(|i| Arc::new(build_command_registry(&databases[i], &pubsub)));
 
         RedisServer {
             databases,
             registries,
-            pubsub_channels: Arc::clone(&pubsub_channels),
-            snapshot_dir,
+            pubsub,
+            keyspace: Arc::new(RwLock::new(())),
+            watches: Arc::new(Mutex::new(Watches::default())),
+            requirepass: None,
+            snapshot_dir: Arc::new(RwLock::new(None)),
             total_connections_served: Arc::new(AtomicUsize::new(0)),
             total_commands_processed: Arc::new(AtomicUsize::new(0)),
             connected_clients: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    pub fn with_requirepass(mut self, password: Option<String>) -> Self {
+        self.requirepass = password
+            .filter(|p| !p.is_empty())
+            .map(|p| Arc::new(p.into_bytes()));
+        self
     }
 
     pub async fn set_snapshot_dir(&self, dir: String) {
@@ -609,12 +753,11 @@ impl RedisServer {
     }
 
     pub fn start_snapshot_task(&self, dir: String, interval: Duration) {
-        let databases: Vec<DataStore> = self.databases.to_vec();
+        let server = self.clone();
         tokio::spawn(async move {
             loop {
                 sleep(interval).await;
-                let snapshots = build_all_snapshots(&databases).await;
-
+                let snapshots = server.build_all_snapshots().await;
                 if let Err(e) = Self::persist_snapshot_to_dir(&dir, snapshots).await {
                     tracing::error!("snapshot persist error: {}", e);
                 } else {
@@ -622,6 +765,43 @@ impl RedisServer {
                 }
             }
         });
+    }
+
+    pub fn start_expiry_task(&self) {
+        let server = self.clone();
+        tokio::spawn(async move {
+            loop {
+                sleep(EXPIRE_CYCLE).await;
+                let removed = server.expire_cycle().await;
+                if removed > 0 {
+                    tracing::debug!("expired {} keys", removed);
+                }
+            }
+        });
+    }
+
+    /// Deletes keys whose TTL has passed, across all databases.
+    pub async fn expire_cycle(&self) -> usize {
+        let mut removed = 0;
+        for (db, store) in self.databases.iter().enumerate() {
+            loop {
+                let batch = store.collect_expired(EXPIRE_BATCH).await;
+                if batch.is_empty() {
+                    break;
+                }
+                let _guard = self.keyspace.write().await;
+                for key in &batch {
+                    if store.expire_if_needed(key).await {
+                        removed += 1;
+                        self.watches.lock().unwrap().touch(db, key);
+                    }
+                }
+                if batch.len() < EXPIRE_BATCH {
+                    break;
+                }
+            }
+        }
+        removed
     }
 
     pub async fn prometheus_metrics(&self) -> String {
@@ -637,7 +817,7 @@ impl RedisServer {
         let mut expiration_count = 0;
 
         for db in &self.databases {
-            string_count += db.strings.read().await.len();
+            string_count += db.strings.read().await.len() + db.hll.read().await.len();
             list_count += db.lists.read().await.len();
             set_count += db.sets.read().await.len();
             hash_count += db.hashes.read().await.len();
@@ -645,7 +825,7 @@ impl RedisServer {
             expiration_count += db.expirations.read().await.len();
         }
 
-        let pubsub_channels = self.pubsub_channels.read().map(|m| m.len()).unwrap_or(0);
+        let pubsub_channels = self.pubsub.read().map(|r| r.num_channels()).unwrap_or(0);
 
         format!(
             "# HELP chabi_connected_clients Number of currently connected clients\n\
@@ -683,7 +863,9 @@ impl RedisServer {
         )
     }
 
+    /// Consistent snapshot of every non-empty database.
     pub async fn build_all_snapshots(&self) -> Vec<(usize, Snapshot)> {
+        let _guard = self.keyspace.read().await;
         build_all_snapshots(&self.databases).await
     }
 
@@ -693,22 +875,19 @@ impl RedisServer {
             tracing::info!("snapshot database not found: {}", db_path.display());
             return Ok(());
         }
-        // Use blocking thread for redb IO
+
         let all_snapshots = tokio::task::spawn_blocking({
             let db_path = db_path.clone();
             move || -> std::result::Result<Vec<(usize, Snapshot)>, BoxedError> {
                 let db = Database::open(db_path)?;
                 let rtxn = db.begin_read()?;
-
                 let mut results = Vec::new();
-
                 for db_idx in 0..NUM_DBS {
                     let snapshot = read_snapshot_for_db(&rtxn, db_idx)?;
                     if !snapshot_is_empty(&snapshot) {
                         results.push((db_idx, snapshot));
                     }
                 }
-
                 Ok(results)
             }
         })
@@ -726,47 +905,42 @@ impl RedisServer {
                 snapshot.hashes.len(),
                 snapshot.sorted_sets.len(),
                 snapshot.hll.len(),
-                snapshot.expirations_epoch_secs.len(),
+                snapshot.expirations_epoch_ms.len(),
             );
         }
 
+        let _guard = self.keyspace.write().await;
         for (db_idx, snapshot) in all_snapshots {
             self.databases[db_idx].restore_from_snapshot(snapshot).await;
         }
-
         Ok(())
     }
 
     async fn persist_snapshot_to_dir(dir: &str, snapshots: Vec<(usize, Snapshot)>) -> Result<()> {
         let dir = dir.to_string();
         tokio::task::spawn_blocking(move || -> Result<()> {
-            // Ensure directory exists
             std::fs::create_dir_all(&dir)?;
             let final_db_path = Self::db_file_path(&dir);
             let tmp_db_path = final_db_path.with_extension("kdb.tmp");
-            // Clean up any previous tmp
+
             if tmp_db_path.exists() {
                 let _ = std::fs::remove_file(&tmp_db_path);
             }
+
             {
-                // Create and write to temporary DB
                 let db = Database::create(&tmp_db_path)?;
                 let write_txn = db.begin_write()?;
-
                 for (db_idx, snapshot) in &snapshots {
                     write_snapshot_for_db(&write_txn, *db_idx, snapshot)?;
                 }
-
                 write_txn.commit()?;
-                // db dropped here to release file handles before rename
             }
-            // Now replace the final DB atomically when possible
+
             #[cfg(target_family = "windows")]
             let _ = std::fs::remove_file(&final_db_path);
             match std::fs::rename(&tmp_db_path, &final_db_path) {
                 Ok(_) => {}
                 Err(e) => {
-                    // Fallback: copy then remove tmp (best-effort on non-atomic platforms)
                     std::fs::copy(&tmp_db_path, &final_db_path)
                         .map(|_| std::fs::remove_file(&tmp_db_path).ok())
                         .map_err(|copy_err| {
@@ -786,7 +960,6 @@ impl RedisServer {
     }
 
     async fn ensure_snapshot_dir(&self) -> String {
-        // Returns configured dir or creates a temp one
         if let Some(dir) = self.snapshot_dir.read().await.clone() {
             return dir;
         }
@@ -815,371 +988,428 @@ impl RedisServer {
     }
 
     async fn handle_connection(&self, stream: TcpStream) -> Result<()> {
-        // Low-latency optimization
         let _ = stream.set_nodelay(true);
-
         self.total_connections_served
             .fetch_add(1, Ordering::Relaxed);
         self.connected_clients.fetch_add(1, Ordering::Relaxed);
 
-        let mut current_db: usize = 0;
-        let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
-        let (tx, mut rx) = mpsc::channel::<(String, String)>(100);
-        let mut subscriptions: HashSet<String> = HashSet::new();
-        // Pattern subscriptions: pattern -> original pattern string
-        let mut pattern_subscriptions: HashSet<String> = HashSet::new();
-        // Transaction state
-        let mut transaction_queue: Option<Vec<(String, Vec<RespValue>)>> = None;
+        let id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
+        let (tx, mut rx) = mpsc::channel(PUBSUB_QUEUE_LEN);
+        let mut conn = Conn {
+            id,
+            db: 0,
+            authenticated: self.requirepass.is_none(),
+            multi: None,
+            multi_failed: false,
+            watched: Vec::new(),
+            dirty: Arc::new(AtomicBool::new(false)),
+            channels: HashSet::new(),
+            patterns: HashSet::new(),
+            subscriber: Subscriber {
+                conn_id: id,
+                sender: tx,
+                overflowed: Arc::new(AtomicBool::new(false)),
+            },
+        };
 
-        let framed = Framed::new(stream, RespParser::new());
-        let (mut sink, mut stream) = framed.split();
-
-        // Helper macro to send response and break on error
-        macro_rules! send_resp {
-            ($resp:expr) => {
-                if let Err(e) = sink.send($resp).await {
-                    tracing::error!("send error: {}", e);
-                    break;
-                }
-            };
-        }
+        let (mut sink, mut frames) = Framed::new(stream, RespParser::new()).split();
 
         loop {
+            if conn.subscriber.overflowed.load(Ordering::Relaxed) {
+                tracing::warn!("closing client {}: pubsub output queue is full", id);
+                break;
+            }
             tokio::select! {
-                maybe_msg = stream.next() => {
-                    match maybe_msg {
-                        Some(Ok(request)) => {
-                            match request {
-                                RespValue::Array(Some(array)) => {
-                                    if array.is_empty() { continue; }
-                                    let command_name = match &array[0] {
-                                        RespValue::BulkString(Some(bytes)) => String::from_utf8_lossy(bytes).to_string().to_uppercase(),
-                                        _ => continue,
-                                    };
-
-                                    self.total_commands_processed.fetch_add(1, Ordering::Relaxed);
-
-                                    // If in MULTI mode, queue commands (except MULTI/EXEC/DISCARD/WATCH/UNWATCH)
-                                    if let Some(ref mut queue) = transaction_queue {
-                                        if !matches!(command_name.as_str(), "MULTI" | "EXEC" | "DISCARD" | "WATCH" | "UNWATCH") {
-                                            let args = array[1..].to_vec();
-                                            queue.push((command_name, args));
-                                            send_resp!(RespValue::SimpleString("QUEUED".to_string()));
-                                            continue;
-                                        }
-                                    }
-
-                                    match command_name.as_str() {
-                                        // --- SELECT ---
-                                        "SELECT" => {
-                                            if array.len() < 2 {
-                                                send_resp!(RespValue::Error("ERR wrong number of arguments for 'select' command".to_string()));
-                                            } else {
-                                                let db_str = match &array[1] {
-                                                    RespValue::BulkString(Some(bytes)) => String::from_utf8_lossy(bytes).to_string(),
-                                                    _ => String::new(),
-                                                };
-                                                match db_str.parse::<usize>() {
-                                                    Ok(idx) if idx < NUM_DBS => {
-                                                        current_db = idx;
-                                                        send_resp!(RespValue::SimpleString("OK".to_string()));
-                                                    }
-                                                    _ => {
-                                                        send_resp!(RespValue::Error("ERR DB index is out of range".to_string()));
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        // --- FLUSHALL ---
-                                        "FLUSHALL" => {
-                                            for db in &self.databases {
-                                                db.strings.write().await.clear();
-                                                db.lists.write().await.clear();
-                                                db.sets.write().await.clear();
-                                                db.hashes.write().await.clear();
-                                                db.sorted_sets.write().await.clear();
-                                                db.hll.write().await.clear();
-                                                db.bitmaps.write().await.clear();
-                                                db.expirations.write().await.clear();
-                                            }
-                                            send_resp!(RespValue::SimpleString("OK".to_string()));
-                                        }
-                                        // --- Transaction commands ---
-                                        "MULTI" => {
-                                            if transaction_queue.is_some() {
-                                                send_resp!(RespValue::Error("ERR MULTI calls can not be nested".to_string()));
-                                            } else {
-                                                transaction_queue = Some(Vec::new());
-                                                send_resp!(RespValue::SimpleString("OK".to_string()));
-                                            }
-                                        }
-                                        "EXEC" => {
-                                            match transaction_queue.take() {
-                                                Some(queued) => {
-                                                    let registry = Arc::clone(&self.registries[current_db]);
-                                                    let mut results = Vec::with_capacity(queued.len());
-                                                    for (cmd, args) in queued {
-                                                        if cmd == "FLUSHALL" {
-                                                            for db in &self.databases {
-                                                                db.strings.write().await.clear();
-                                                                db.lists.write().await.clear();
-                                                                db.sets.write().await.clear();
-                                                                db.hashes.write().await.clear();
-                                                                db.sorted_sets.write().await.clear();
-                                                                db.hll.write().await.clear();
-                                                                db.bitmaps.write().await.clear();
-                                                                db.expirations.write().await.clear();
-                                                            }
-                                                            results.push(RespValue::SimpleString("OK".to_string()));
-                                                        } else if cmd == "SELECT" {
-                                                            // SELECT inside MULTI: update current_db
-                                                            if let Some(RespValue::BulkString(Some(bytes))) = args.first() {
-                                                                let db_str = String::from_utf8_lossy(bytes).to_string();
-                                                                match db_str.parse::<usize>() {
-                                                                    Ok(idx) if idx < NUM_DBS => {
-                                                                        current_db = idx;
-                                                                        results.push(RespValue::SimpleString("OK".to_string()));
-                                                                    }
-                                                                    _ => {
-                                                                        results.push(RespValue::Error("ERR DB index is out of range".to_string()));
-                                                                    }
-                                                                }
-                                                            } else {
-                                                                results.push(RespValue::Error("ERR wrong number of arguments for 'select' command".to_string()));
-                                                            }
-                                                        } else {
-                                                            match registry.get(&cmd) {
-                                                                Some(handler) => {
-                                                                    match handler.execute(args).await {
-                                                                        Ok(resp) => results.push(resp),
-                                                                        Err(e) => results.push(RespValue::Error(format!("ERR {}", e))),
-                                                                    }
-                                                                }
-                                                                None => {
-                                                                    results.push(RespValue::Error(format!("ERR unknown command '{}'", cmd)));
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                    send_resp!(RespValue::Array(Some(results)));
-                                                }
-                                                None => {
-                                                    send_resp!(RespValue::Error("ERR EXEC without MULTI".to_string()));
-                                                }
-                                            }
-                                        }
-                                        "DISCARD" => {
-                                            if transaction_queue.is_some() {
-                                                transaction_queue = None;
-                                                send_resp!(RespValue::SimpleString("OK".to_string()));
-                                            } else {
-                                                send_resp!(RespValue::Error("ERR DISCARD without MULTI".to_string()));
-                                            }
-                                        }
-                                        "WATCH" => {
-                                            // WATCH is a stub - we don't track key versions but accept the command
-                                            if transaction_queue.is_some() {
-                                                send_resp!(RespValue::Error("ERR WATCH inside MULTI is not allowed".to_string()));
-                                            } else {
-                                                send_resp!(RespValue::SimpleString("OK".to_string()));
-                                            }
-                                        }
-                                        "UNWATCH" => {
-                                            send_resp!(RespValue::SimpleString("OK".to_string()));
-                                        }
-                                        // --- PubSub commands ---
-                                        "SUBSCRIBE" => {
-                                            for arg in array.iter().skip(1) {
-                                                let channel = match arg {
-                                                    RespValue::BulkString(Some(bytes)) => String::from_utf8_lossy(bytes).to_string(),
-                                                    _ => continue,
-                                                };
-                                                if !subscriptions.contains(&channel) {
-                                                    {
-                                                        let mut map = self.pubsub_channels.write().unwrap();
-                                                        let vec = map.entry(channel.clone()).or_default();
-                                                        vec.push((conn_id, tx.clone()));
-                                                    }
-                                                    subscriptions.insert(channel.clone());
-                                                }
-                                                let total = subscriptions.len() + pattern_subscriptions.len();
-                                                let resp = RespValue::Array(Some(vec![
-                                                    RespValue::BulkString(Some("subscribe".as_bytes().to_vec())),
-                                                    RespValue::BulkString(Some(channel.as_bytes().to_vec())),
-                                                    RespValue::Integer(total as i64),
-                                                ]));
-                                                send_resp!(resp);
-                                            }
-                                        }
-                                        "UNSUBSCRIBE" => {
-                                            let targets: Vec<String> = if array.len() == 1 {
-                                                subscriptions.iter().cloned().collect()
-                                            } else {
-                                                array.iter().skip(1).filter_map(|arg| {
-                                                    match arg { RespValue::BulkString(Some(bytes)) => Some(String::from_utf8_lossy(bytes).to_string()), _ => None }
-                                                }).collect()
-                                            };
-                                            for channel in targets {
-                                                {
-                                                    let mut map = self.pubsub_channels.write().unwrap();
-                                                    if let Some(vec) = map.get_mut(&channel) {
-                                                        if let Some(pos) = vec.iter().position(|(id, _)| *id == conn_id) {
-                                                            vec.swap_remove(pos);
-                                                        }
-                                                        if vec.is_empty() { map.remove(&channel); }
-                                                    }
-                                                }
-                                                subscriptions.remove(&channel);
-                                                let total = subscriptions.len() + pattern_subscriptions.len();
-                                                let resp = RespValue::Array(Some(vec![
-                                                    RespValue::BulkString(Some("unsubscribe".as_bytes().to_vec())),
-                                                    RespValue::BulkString(Some(channel.as_bytes().to_vec())),
-                                                    RespValue::Integer(total as i64),
-                                                ]));
-                                                send_resp!(resp);
-                                            }
-                                        }
-                                        "PSUBSCRIBE" => {
-                                            for arg in array.iter().skip(1) {
-                                                let pattern = match arg {
-                                                    RespValue::BulkString(Some(bytes)) => String::from_utf8_lossy(bytes).to_string(),
-                                                    _ => continue,
-                                                };
-                                                pattern_subscriptions.insert(pattern.clone());
-                                                let total = subscriptions.len() + pattern_subscriptions.len();
-                                                let resp = RespValue::Array(Some(vec![
-                                                    RespValue::BulkString(Some("psubscribe".as_bytes().to_vec())),
-                                                    RespValue::BulkString(Some(pattern.as_bytes().to_vec())),
-                                                    RespValue::Integer(total as i64),
-                                                ]));
-                                                send_resp!(resp);
-                                            }
-                                        }
-                                        "PUNSUBSCRIBE" => {
-                                            let targets: Vec<String> = if array.len() == 1 {
-                                                pattern_subscriptions.iter().cloned().collect()
-                                            } else {
-                                                array.iter().skip(1).filter_map(|arg| {
-                                                    match arg { RespValue::BulkString(Some(bytes)) => Some(String::from_utf8_lossy(bytes).to_string()), _ => None }
-                                                }).collect()
-                                            };
-                                            for pattern in targets {
-                                                pattern_subscriptions.remove(&pattern);
-                                                let total = subscriptions.len() + pattern_subscriptions.len();
-                                                let resp = RespValue::Array(Some(vec![
-                                                    RespValue::BulkString(Some("punsubscribe".as_bytes().to_vec())),
-                                                    RespValue::BulkString(Some(pattern.as_bytes().to_vec())),
-                                                    RespValue::Integer(total as i64),
-                                                ]));
-                                                send_resp!(resp);
-                                            }
-                                        }
-                                        "QUIT" => {
-                                            send_resp!(RespValue::SimpleString("OK".to_string()));
-                                            break;
-                                        }
-                                        "RESET" => {
-                                            // Reset connection state: DB selection, transactions, subscriptions
-                                            current_db = 0;
-                                            transaction_queue = None;
-                                            // Unsubscribe from all channels
-                                            {
-                                                let mut map = self.pubsub_channels.write().unwrap();
-                                                for channel in &subscriptions {
-                                                    if let Some(vec) = map.get_mut(channel) {
-                                                        if let Some(pos) = vec.iter().position(|(id, _)| *id == conn_id) {
-                                                            vec.swap_remove(pos);
-                                                        }
-                                                        if vec.is_empty() { map.remove(channel); }
-                                                    }
-                                                }
-                                            }
-                                            subscriptions.clear();
-                                            pattern_subscriptions.clear();
-                                            send_resp!(RespValue::SimpleString("RESET".to_string()));
-                                        }
-                                        "SAVE" => {
-                                            // Perform a synchronous snapshot dump to the configured directory
-                                            let snapshots = self.build_all_snapshots().await;
-                                            let dir = self.ensure_snapshot_dir().await;
-                                            match Self::persist_snapshot_to_dir(&dir, snapshots).await {
-                                                Ok(_) => {
-                                                    send_resp!(RespValue::SimpleString("OK".to_string()));
-                                                }
-                                                Err(e) => {
-                                                    send_resp!(RespValue::Error(format!("ERR snapshot failed: {}", e)));
-                                                }
-                                            }
-                                        }
-                                        _ => {
-                                            let registry = Arc::clone(&self.registries[current_db]);
-                                            let args = array[1..].to_vec();
-                                            match registry.get(&command_name) {
-                                                Some(handler) => {
-                                                    let response = handler.execute(args).await?;
-                                                    send_resp!(response);
-                                                },
-                                                None => {
-                                                    let err = RespValue::Error(format!("ERR unknown command '{}'", command_name));
-                                                    send_resp!(err);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                _ => {
-                                    let err = RespValue::Error("ERR invalid request format".to_string());
-                                    send_resp!(err);
-                                }
-                            }
+                frame = frames.next() => match frame {
+                    Some(Ok(RespValue::Array(Some(items)))) => {
+                        if items.is_empty() {
+                            continue;
                         }
-                        Some(Err(e)) => {
-                            tracing::error!("decode error: {}", e);
-                            break;
-                        }
-                        None => {
-                            // stream closed
+                        let (replies, close) = self.dispatch(&mut conn, items).await;
+                        if !write_replies(&mut sink, replies).await || close {
                             break;
                         }
                     }
-                }
-                msg = rx.recv() => {
-                    match msg {
-                        Some((channel, message)) => {
-                            let resp = RespValue::Array(Some(vec![
-                                RespValue::BulkString(Some("message".as_bytes().to_vec())),
-                                RespValue::BulkString(Some(channel.as_bytes().to_vec())),
-                                RespValue::BulkString(Some(message.as_bytes().to_vec())),
-                            ]));
-                            send_resp!(resp);
+                    Some(Ok(_)) => {
+                        let reply = err("ERR invalid request format");
+                        if !write_replies(&mut sink, vec![reply]).await {
+                            break;
                         }
-                        None => { break; }
+                    }
+                    Some(Err(e)) => {
+                        tracing::debug!("protocol error from client {}: {}", id, e);
+                        let reply = err(format!("ERR Protocol error: {}", e));
+                        let _ = write_replies(&mut sink, vec![reply]).await;
+                        break;
+                    }
+                    None => break,
+                },
+                Some(msg) = rx.recv() => {
+                    if !write_replies(&mut sink, vec![msg.into_resp()]).await {
+                        break;
                     }
                 }
             }
         }
 
         self.connected_clients.fetch_sub(1, Ordering::Relaxed);
+        self.pubsub.write().unwrap().remove_connection(id);
+        self.watches.lock().unwrap().remove(id, &conn.watched);
+        Ok(())
+    }
 
-        // Cleanup on disconnect: remove this connection from all channels
+    /// Runs one client command. Returns the replies and whether to close the connection.
+    async fn dispatch(&self, conn: &mut Conn, mut items: Vec<RespValue>) -> (Vec<RespValue>, bool) {
+        let name = match &items[0] {
+            RespValue::BulkString(Some(bytes)) => String::from_utf8_lossy(bytes).to_uppercase(),
+            _ => return (vec![err("ERR invalid command name")], false),
+        };
+        let args = items.split_off(1);
+        self.total_commands_processed
+            .fetch_add(1, Ordering::Relaxed);
+
+        if !conn.authenticated && !matches!(name.as_str(), "AUTH" | "HELLO" | "QUIT" | "RESET") {
+            return (vec![err("NOAUTH Authentication required.")], false);
+        }
+
+        if conn.subscriptions() > 0
+            && !matches!(
+                name.as_str(),
+                "SUBSCRIBE"
+                    | "UNSUBSCRIBE"
+                    | "PSUBSCRIBE"
+                    | "PUNSUBSCRIBE"
+                    | "PING"
+                    | "QUIT"
+                    | "RESET"
+            )
         {
-            let mut map = self.pubsub_channels.write().unwrap();
-            for vec in map.values_mut() {
-                if let Some(pos) = vec.iter().position(|(id, _)| *id == conn_id) {
-                    vec.swap_remove(pos);
+            return (
+                vec![err(format!(
+                    "ERR Can't execute '{}': only (P)SUBSCRIBE / (P)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context",
+                    name.to_lowercase()
+                ))],
+                false,
+            );
+        }
+
+        if let Some(queue) = conn.multi.as_mut() {
+            if !matches!(
+                name.as_str(),
+                "MULTI" | "EXEC" | "DISCARD" | "WATCH" | "QUIT" | "RESET"
+            ) {
+                if !self.is_known(&name) {
+                    conn.multi_failed = true;
+                    return (vec![unknown_command(&name)], false);
                 }
-            }
-            let empty: Vec<String> = map
-                .iter()
-                .filter(|(_, v)| v.is_empty())
-                .map(|(k, _)| k.clone())
-                .collect();
-            for ch in empty {
-                map.remove(&ch);
+                queue.push((name, args));
+                return (vec![RespValue::SimpleString("QUEUED".to_string())], false);
             }
         }
 
-        Ok(())
+        let reply = match name.as_str() {
+            "QUIT" => return (vec![ok()], true),
+            "RESET" => {
+                self.reset(conn);
+                RespValue::SimpleString("RESET".to_string())
+            }
+            "AUTH" => self.auth(conn, &args),
+            "SELECT" => select(conn, &args),
+            "MULTI" => {
+                if conn.multi.is_some() {
+                    err("ERR MULTI calls can not be nested")
+                } else {
+                    conn.multi = Some(Vec::new());
+                    conn.multi_failed = false;
+                    ok()
+                }
+            }
+            "EXEC" => self.exec(conn).await,
+            "DISCARD" => {
+                if conn.multi.take().is_some() {
+                    conn.multi_failed = false;
+                    self.unwatch(conn);
+                    ok()
+                } else {
+                    err("ERR DISCARD without MULTI")
+                }
+            }
+            "WATCH" => {
+                if conn.multi.is_some() {
+                    err("ERR WATCH inside MULTI is not allowed")
+                } else if args.is_empty() {
+                    wrong_args("watch")
+                } else {
+                    let mut watches = self.watches.lock().unwrap();
+                    for key in args.iter().filter_map(arg_bytes) {
+                        watches.add(conn.db, key.clone(), conn.id, &conn.dirty);
+                        conn.watched.push((conn.db, key));
+                    }
+                    ok()
+                }
+            }
+            "UNWATCH" => {
+                self.unwatch(conn);
+                ok()
+            }
+            "SUBSCRIBE" | "PSUBSCRIBE" => return (self.subscribe(conn, &name, &args), false),
+            "UNSUBSCRIBE" | "PUNSUBSCRIBE" => return (self.unsubscribe(conn, &name, &args), false),
+            _ => self.run_command(conn.db, &name, args).await,
+        };
+        (vec![reply], false)
+    }
+
+    fn is_known(&self, name: &str) -> bool {
+        self.registries[0].contains_key(name)
+            || matches!(name, "SELECT" | "FLUSHALL" | "SAVE" | "UNWATCH")
+    }
+
+    fn auth(&self, conn: &mut Conn, args: &[RespValue]) -> RespValue {
+        let (user, password) = match args {
+            [password] => (None, password),
+            [user, password] => (arg_bytes(user), password),
+            _ => return wrong_args("auth"),
+        };
+        let Some(expected) = &self.requirepass else {
+            return err("ERR AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?");
+        };
+        let user_ok = user.is_none_or(|u| u == b"default");
+        match arg_bytes(password) {
+            Some(p) if user_ok && constant_time_eq(&p, expected) => {
+                conn.authenticated = true;
+                ok()
+            }
+            _ => err("WRONGPASS invalid username-password pair or user is disabled."),
+        }
+    }
+
+    fn unwatch(&self, conn: &mut Conn) {
+        if !conn.watched.is_empty() {
+            self.watches.lock().unwrap().remove(conn.id, &conn.watched);
+            conn.watched.clear();
+        }
+        conn.dirty.store(false, Ordering::Relaxed);
+    }
+
+    fn reset(&self, conn: &mut Conn) {
+        conn.multi = None;
+        conn.multi_failed = false;
+        self.unwatch(conn);
+        conn.db = 0;
+        self.pubsub.write().unwrap().remove_connection(conn.id);
+        conn.channels.clear();
+        conn.patterns.clear();
+        conn.authenticated = self.requirepass.is_none();
+    }
+
+    fn subscribe(&self, conn: &mut Conn, name: &str, args: &[RespValue]) -> Vec<RespValue> {
+        if args.is_empty() {
+            return vec![wrong_args(name)];
+        }
+        let pattern = name == "PSUBSCRIBE";
+        let kind = name.to_lowercase();
+        let mut replies = Vec::with_capacity(args.len());
+        for target in args.iter().filter_map(arg_bytes) {
+            {
+                let mut registry = self.pubsub.write().unwrap();
+                if pattern {
+                    registry.psubscribe(&target, &conn.subscriber);
+                } else {
+                    registry.subscribe(&target, &conn.subscriber);
+                }
+            }
+            if pattern {
+                conn.patterns.insert(target.clone());
+            } else {
+                conn.channels.insert(target.clone());
+            }
+            replies.push(subscription_reply(
+                &kind,
+                Some(target),
+                conn.subscriptions(),
+            ));
+        }
+        replies
+    }
+
+    fn unsubscribe(&self, conn: &mut Conn, name: &str, args: &[RespValue]) -> Vec<RespValue> {
+        let pattern = name == "PUNSUBSCRIBE";
+        let kind = name.to_lowercase();
+        let targets: Vec<Vec<u8>> = if args.is_empty() {
+            let current = if pattern {
+                &conn.patterns
+            } else {
+                &conn.channels
+            };
+            current.iter().cloned().collect()
+        } else {
+            args.iter().filter_map(arg_bytes).collect()
+        };
+        if targets.is_empty() {
+            return vec![subscription_reply(&kind, None, conn.subscriptions())];
+        }
+        let mut replies = Vec::with_capacity(targets.len());
+        for target in targets {
+            {
+                let mut registry = self.pubsub.write().unwrap();
+                if pattern {
+                    registry.punsubscribe(&target, conn.id);
+                } else {
+                    registry.unsubscribe(&target, conn.id);
+                }
+            }
+            if pattern {
+                conn.patterns.remove(&target);
+            } else {
+                conn.channels.remove(&target);
+            }
+            replies.push(subscription_reply(
+                &kind,
+                Some(target),
+                conn.subscriptions(),
+            ));
+        }
+        replies
+    }
+
+    async fn exec(&self, conn: &mut Conn) -> RespValue {
+        let Some(queued) = conn.multi.take() else {
+            return err("ERR EXEC without MULTI");
+        };
+        if std::mem::take(&mut conn.multi_failed) {
+            self.unwatch(conn);
+            return err("EXECABORT Transaction discarded because of previous errors.");
+        }
+
+        let _guard = self.keyspace.write().await;
+        let dirty = conn.dirty.load(Ordering::Relaxed);
+        self.unwatch(conn);
+        if dirty {
+            return RespValue::Array(None);
+        }
+
+        let mut results = Vec::with_capacity(queued.len());
+        for (name, args) in queued {
+            let reply = match name.as_str() {
+                "SELECT" => select(conn, &args),
+                "FLUSHALL" => {
+                    self.flush_all_unlocked().await;
+                    ok()
+                }
+                "SAVE" => self.save(false).await,
+                "BGSAVE" => self.bgsave(),
+                "UNWATCH" => ok(),
+                _ => {
+                    self.run_unlocked(conn.db, &name, args, &command_spec(&name))
+                        .await
+                }
+            };
+            results.push(reply);
+        }
+        RespValue::Array(Some(results))
+    }
+
+    async fn run_command(&self, db: usize, name: &str, args: Vec<RespValue>) -> RespValue {
+        match name {
+            "FLUSHALL" => {
+                let _guard = self.keyspace.write().await;
+                self.flush_all_unlocked().await;
+                ok()
+            }
+            "SAVE" => self.save(true).await,
+            "BGSAVE" => self.bgsave(),
+            _ => {
+                let spec = command_spec(name);
+                if spec.write {
+                    let _guard = self.keyspace.write().await;
+                    self.run_unlocked(db, name, args, &spec).await
+                } else {
+                    let _guard = self.keyspace.read().await;
+                    self.run_unlocked(db, name, args, &spec).await
+                }
+            }
+        }
+    }
+
+    /// Executes a registry command. The caller holds the keyspace lock.
+    async fn run_unlocked(
+        &self,
+        db: usize,
+        name: &str,
+        args: Vec<RespValue>,
+        spec: &CommandSpec,
+    ) -> RespValue {
+        let Some(handler) = self.registries[db].get(name) else {
+            return unknown_command(name);
+        };
+        let store = &self.databases[db];
+
+        let keys = spec.keys.keys(&args);
+        for key in &keys {
+            if store.expire_if_needed(key).await {
+                self.watches.lock().unwrap().touch(db, key);
+            }
+        }
+
+        if let Some(ty) = spec.ty {
+            for key in spec.checked.keys(&args) {
+                if matches!(store.key_type(&key).await, Some(actual) if actual != ty) {
+                    return err(WRONGTYPE);
+                }
+            }
+        }
+
+        let dest = spec.dest.and_then(|i| args.get(i)).and_then(arg_bytes);
+        let reply = match handler.execute(args).await {
+            Ok(reply) => reply,
+            Err(e) => err(format!("ERR {}", e)),
+        };
+
+        if spec.write && !matches!(reply, RespValue::Error(_)) {
+            if let (Some(dest), Some(ty)) = (&dest, spec.ty) {
+                store.remove_except(dest, ty).await;
+                store.expirations.write().await.remove(dest);
+            }
+            let watches = self.watches.lock().unwrap();
+            if name == "FLUSHDB" {
+                watches.touch_db(Some(db));
+            } else {
+                for key in &keys {
+                    watches.touch(db, key);
+                }
+            }
+        }
+        reply
+    }
+
+    async fn flush_all_unlocked(&self) {
+        for db in &self.databases {
+            db.flush().await;
+        }
+        self.watches.lock().unwrap().touch_db(None);
+    }
+
+    async fn save(&self, lock: bool) -> RespValue {
+        let snapshots = if lock {
+            self.build_all_snapshots().await
+        } else {
+            build_all_snapshots(&self.databases).await
+        };
+        let dir = self.ensure_snapshot_dir().await;
+        match Self::persist_snapshot_to_dir(&dir, snapshots).await {
+            Ok(_) => ok(),
+            Err(e) => err(format!("ERR snapshot failed: {}", e)),
+        }
+    }
+
+    fn bgsave(&self) -> RespValue {
+        let server = self.clone();
+        tokio::spawn(async move {
+            if let RespValue::Error(e) = server.save(true).await {
+                tracing::error!("background save failed: {}", e);
+            }
+        });
+        RespValue::SimpleString("Background saving started".to_string())
     }
 
     pub async fn run_server(&self, addr: SocketAddr) -> Result<()> {
@@ -1189,7 +1419,6 @@ impl RedisServer {
         loop {
             let (socket, addr) = listener.accept().await?;
             tracing::debug!("New connection from {}", addr);
-
             let server = self.clone();
             tokio::spawn(async move {
                 if let Err(e) = server.handle_connection(socket).await {
@@ -1197,6 +1426,12 @@ impl RedisServer {
                 }
             });
         }
+    }
+}
+
+impl Default for RedisServer {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -1219,17 +1454,49 @@ fn snapshot_is_empty(s: &Snapshot) -> bool {
         && s.hashes.is_empty()
         && s.sorted_sets.is_empty()
         && s.hll.is_empty()
-        && s.expirations_epoch_secs.is_empty()
+        && s.expirations_epoch_ms.is_empty()
 }
 
-/// Return the redb table name for a given DB index and base table name.
-/// DB 0 uses unprefixed names for backward compatibility.
+/// Table name in the current (byte-keyed) format.
 fn table_name(db_idx: usize, base: &str) -> String {
+    if db_idx == 0 {
+        format!("v2_{}", base)
+    } else {
+        format!("v2_db{}_{}", db_idx, base)
+    }
+}
+
+/// Table name used by older versions, which keyed tables by UTF-8 strings.
+fn legacy_table_name(db_idx: usize, base: &str) -> String {
     if db_idx == 0 {
         base.to_string()
     } else {
         format!("db{}_{}", db_idx, base)
     }
+}
+
+fn encode<T: serde::Serialize>(value: &T) -> Result<Vec<u8>> {
+    Ok(bincode::serde::encode_to_vec(
+        value,
+        bincode::config::standard(),
+    )?)
+}
+
+fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    Ok(bincode::serde::decode_from_slice(bytes, bincode::config::standard())?.0)
+}
+
+fn write_table<'a>(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+    rows: impl Iterator<Item = (&'a [u8], Vec<u8>)>,
+) -> Result<()> {
+    let tdef: TableDefinition<&[u8], &[u8]> = TableDefinition::new(name);
+    let mut table = write_txn.open_table(tdef)?;
+    for (k, v) in rows {
+        table.insert(k, v.as_slice())?;
+    }
+    Ok(())
 }
 
 /// Write a single DB's snapshot into the given redb write transaction.
@@ -1238,213 +1505,180 @@ fn write_snapshot_for_db(
     db_idx: usize,
     snapshot: &Snapshot,
 ) -> Result<()> {
-    // Strings
-    {
-        let tname = table_name(db_idx, "strings");
-        let tdef: TableDefinition<&str, &[u8]> = TableDefinition::new(&tname);
-        let mut table = write_txn.open_table(tdef)?;
-        for (k, v) in snapshot.strings.iter() {
-            table.insert(k.as_str(), v.as_bytes())?;
-        }
+    write_table(
+        write_txn,
+        &table_name(db_idx, "strings"),
+        snapshot
+            .strings
+            .iter()
+            .map(|(k, v)| (k.as_slice(), v.clone())),
+    )?;
+    write_table(
+        write_txn,
+        &table_name(db_idx, "hll"),
+        snapshot.hll.iter().map(|(k, v)| (k.as_slice(), v.clone())),
+    )?;
+
+    let mut encoded = Vec::new();
+    for (k, v) in &snapshot.lists {
+        encoded.push((k.as_slice(), encode(v)?));
     }
-    // Lists
-    {
-        let tname = table_name(db_idx, "lists");
-        let tdef: TableDefinition<&str, &[u8]> = TableDefinition::new(&tname);
-        let mut table = write_txn.open_table(tdef)?;
-        for (k, v) in snapshot.lists.iter() {
-            let bytes = bincode::serde::encode_to_vec(v, bincode::config::standard())?;
-            table.insert(k.as_str(), bytes.as_slice())?;
-        }
+    write_table(write_txn, &table_name(db_idx, "lists"), encoded.into_iter())?;
+
+    let mut encoded = Vec::new();
+    for (k, v) in &snapshot.sets {
+        encoded.push((k.as_slice(), encode(v)?));
     }
-    // Sets
-    {
-        let tname = table_name(db_idx, "sets");
-        let tdef: TableDefinition<&str, &[u8]> = TableDefinition::new(&tname);
-        let mut table = write_txn.open_table(tdef)?;
-        for (k, v) in snapshot.sets.iter() {
-            let bytes = bincode::serde::encode_to_vec(v, bincode::config::standard())?;
-            table.insert(k.as_str(), bytes.as_slice())?;
-        }
+    write_table(write_txn, &table_name(db_idx, "sets"), encoded.into_iter())?;
+
+    let mut encoded = Vec::new();
+    for (k, v) in &snapshot.hashes {
+        encoded.push((k.as_slice(), encode(v)?));
     }
-    // Hashes
-    {
-        let tname = table_name(db_idx, "hashes");
-        let tdef: TableDefinition<&str, &[u8]> = TableDefinition::new(&tname);
-        let mut table = write_txn.open_table(tdef)?;
-        for (k, v) in snapshot.hashes.iter() {
-            let bytes = bincode::serde::encode_to_vec(v, bincode::config::standard())?;
-            table.insert(k.as_str(), bytes.as_slice())?;
-        }
+    write_table(
+        write_txn,
+        &table_name(db_idx, "hashes"),
+        encoded.into_iter(),
+    )?;
+
+    let mut encoded = Vec::new();
+    for (k, v) in &snapshot.sorted_sets {
+        encoded.push((k.as_slice(), encode(v)?));
     }
-    // Sorted Sets
-    {
-        let tname = table_name(db_idx, "sorted_sets");
-        let tdef: TableDefinition<&str, &[u8]> = TableDefinition::new(&tname);
-        let mut table = write_txn.open_table(tdef)?;
-        for (k, v) in snapshot.sorted_sets.iter() {
-            let bytes = bincode::serde::encode_to_vec(v, bincode::config::standard())?;
-            table.insert(k.as_str(), bytes.as_slice())?;
-        }
-    }
-    // HyperLogLog
-    {
-        let tname = table_name(db_idx, "hll");
-        let tdef: TableDefinition<&str, &[u8]> = TableDefinition::new(&tname);
-        let mut table = write_txn.open_table(tdef)?;
-        for (k, v) in snapshot.hll.iter() {
-            table.insert(k.as_str(), v.as_slice())?;
-        }
-    }
-    // Expirations
-    {
-        let tname = table_name(db_idx, "expirations");
-        let tdef: TableDefinition<&str, u64> = TableDefinition::new(&tname);
-        let mut table = write_txn.open_table(tdef)?;
-        for (k, ts) in snapshot.expirations_epoch_secs.iter() {
-            table.insert(k.as_str(), *ts)?;
-        }
+    write_table(
+        write_txn,
+        &table_name(db_idx, "sorted_sets"),
+        encoded.into_iter(),
+    )?;
+
+    let tname = table_name(db_idx, "expirations_ms");
+    let tdef: TableDefinition<&[u8], u64> = TableDefinition::new(&tname);
+    let mut table = write_txn.open_table(tdef)?;
+    for (k, ts) in &snapshot.expirations_epoch_ms {
+        table.insert(k.as_slice(), *ts)?;
     }
     Ok(())
 }
 
-/// Read a single DB's snapshot from a redb read transaction.
-fn read_snapshot_for_db(
-    rtxn: &redb::ReadTransaction,
-    db_idx: usize,
-) -> std::result::Result<Snapshot, BoxedError> {
-    // Strings
-    let mut strings = HashMap::new();
-    {
-        let tname = table_name(db_idx, "strings");
-        let tdef: TableDefinition<&str, &[u8]> = TableDefinition::new(&tname);
-        if let Ok(table) = rtxn.open_table(tdef) {
-            for item in table.iter()? {
-                let (k, v) = item?;
-                let key = k.value().to_string();
-                let val = String::from_utf8(v.value().to_vec())?;
-                strings.insert(key, val);
-            }
+type Rows<V> = Option<Vec<(Vec<u8>, V)>>;
+
+fn read_rows(rtxn: &ReadTransaction, name: &str, legacy: bool) -> Result<Rows<Vec<u8>>> {
+    let mut rows = Vec::new();
+    if legacy {
+        let tdef: TableDefinition<&str, &[u8]> = TableDefinition::new(name);
+        let table = match rtxn.open_table(tdef) {
+            Ok(t) => t,
+            Err(TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        for item in table.iter()? {
+            let (k, v) = item?;
+            rows.push((k.value().as_bytes().to_vec(), v.value().to_vec()));
+        }
+    } else {
+        let tdef: TableDefinition<&[u8], &[u8]> = TableDefinition::new(name);
+        let table = match rtxn.open_table(tdef) {
+            Ok(t) => t,
+            Err(TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        for item in table.iter()? {
+            let (k, v) = item?;
+            rows.push((k.value().to_vec(), v.value().to_vec()));
         }
     }
-
-    // Lists
-    let mut lists = HashMap::new();
-    {
-        let tname = table_name(db_idx, "lists");
-        let tdef: TableDefinition<&str, &[u8]> = TableDefinition::new(&tname);
-        if let Ok(table) = rtxn.open_table(tdef) {
-            for item in table.iter()? {
-                let (k, v) = item?;
-                let key = k.value().to_string();
-                let val: Vec<String> =
-                    bincode::serde::decode_from_slice(v.value(), bincode::config::standard())?.0;
-                lists.insert(key, val);
-            }
-        }
-    }
-
-    // Sets
-    let mut sets = HashMap::new();
-    {
-        let tname = table_name(db_idx, "sets");
-        let tdef: TableDefinition<&str, &[u8]> = TableDefinition::new(&tname);
-        if let Ok(table) = rtxn.open_table(tdef) {
-            for item in table.iter()? {
-                let (k, v) = item?;
-                let key = k.value().to_string();
-                let val: HashSet<String> =
-                    bincode::serde::decode_from_slice(v.value(), bincode::config::standard())?.0;
-                sets.insert(key, val);
-            }
-        }
-    }
-
-    // Hashes
-    let mut hashes = HashMap::new();
-    {
-        let tname = table_name(db_idx, "hashes");
-        let tdef: TableDefinition<&str, &[u8]> = TableDefinition::new(&tname);
-        if let Ok(table) = rtxn.open_table(tdef) {
-            for item in table.iter()? {
-                let (k, v) = item?;
-                let key = k.value().to_string();
-                let val: HashMap<String, String> =
-                    bincode::serde::decode_from_slice(v.value(), bincode::config::standard())?.0;
-                hashes.insert(key, val);
-            }
-        }
-    }
-
-    // Sorted Sets
-    let mut sorted_sets = HashMap::new();
-    {
-        let tname = table_name(db_idx, "sorted_sets");
-        let tdef: TableDefinition<&str, &[u8]> = TableDefinition::new(&tname);
-        if let Ok(table) = rtxn.open_table(tdef) {
-            for item in table.iter()? {
-                let (k, v) = item?;
-                let key = k.value().to_string();
-                let val: SortedSet =
-                    bincode::serde::decode_from_slice(v.value(), bincode::config::standard())?.0;
-                sorted_sets.insert(key, val);
-            }
-        }
-    }
-
-    // HyperLogLog
-    let mut hll = HashMap::new();
-    {
-        let tname = table_name(db_idx, "hll");
-        let tdef: TableDefinition<&str, &[u8]> = TableDefinition::new(&tname);
-        if let Ok(table) = rtxn.open_table(tdef) {
-            for item in table.iter()? {
-                let (k, v) = item?;
-                let key = k.value().to_string();
-                let val = v.value().to_vec();
-                hll.insert(key, val);
-            }
-        }
-    }
-
-    // Expirations
-    let mut expirations_epoch_secs = HashMap::new();
-    {
-        let tname = table_name(db_idx, "expirations");
-        let tdef: TableDefinition<&str, u64> = TableDefinition::new(&tname);
-        if let Ok(table) = rtxn.open_table(tdef) {
-            for item in table.iter()? {
-                let (k, v) = item?;
-                let key = k.value().to_string();
-                let val = v.value();
-                expirations_epoch_secs.insert(key, val);
-            }
-        }
-    }
-
-    Ok(Snapshot {
-        strings,
-        lists,
-        sets,
-        hashes,
-        sorted_sets,
-        hll,
-        expirations_epoch_secs,
-    })
+    Ok(Some(rows))
 }
 
-impl Clone for RedisServer {
-    fn clone(&self) -> Self {
-        RedisServer {
-            databases: self.databases.clone(),
-            registries: self.registries.clone(),
-            pubsub_channels: Arc::clone(&self.pubsub_channels),
-            snapshot_dir: Arc::clone(&self.snapshot_dir),
-            total_connections_served: Arc::clone(&self.total_connections_served),
-            total_commands_processed: Arc::clone(&self.total_commands_processed),
-            connected_clients: Arc::clone(&self.connected_clients),
+fn read_expirations(rtxn: &ReadTransaction, db_idx: usize, legacy: bool) -> Result<Rows<u64>> {
+    let mut rows = Vec::new();
+    if legacy {
+        let tname = legacy_table_name(db_idx, "expirations");
+        let tdef: TableDefinition<&str, u64> = TableDefinition::new(&tname);
+        let table = match rtxn.open_table(tdef) {
+            Ok(t) => t,
+            Err(TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        for item in table.iter()? {
+            let (k, v) = item?;
+            rows.push((
+                k.value().as_bytes().to_vec(),
+                v.value().saturating_mul(1000),
+            ));
+        }
+    } else {
+        let tname = table_name(db_idx, "expirations_ms");
+        let tdef: TableDefinition<&[u8], u64> = TableDefinition::new(&tname);
+        let table = match rtxn.open_table(tdef) {
+            Ok(t) => t,
+            Err(TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        for item in table.iter()? {
+            let (k, v) = item?;
+            rows.push((k.value().to_vec(), v.value()));
         }
     }
+    Ok(Some(rows))
+}
+
+fn read_format(rtxn: &ReadTransaction, db_idx: usize, legacy: bool) -> Result<Option<Snapshot>> {
+    let name = |base: &str| {
+        if legacy {
+            legacy_table_name(db_idx, base)
+        } else {
+            table_name(db_idx, base)
+        }
+    };
+    let mut snapshot = Snapshot::default();
+    let mut found = false;
+
+    if let Some(rows) = read_rows(rtxn, &name("strings"), legacy)? {
+        found = true;
+        snapshot.strings = rows.into_iter().collect();
+    }
+    if let Some(rows) = read_rows(rtxn, &name("hll"), legacy)? {
+        found = true;
+        snapshot.hll = rows.into_iter().collect();
+    }
+    if let Some(rows) = read_rows(rtxn, &name("lists"), legacy)? {
+        found = true;
+        for (k, v) in rows {
+            snapshot.lists.insert(k, decode(&v)?);
+        }
+    }
+    if let Some(rows) = read_rows(rtxn, &name("sets"), legacy)? {
+        found = true;
+        for (k, v) in rows {
+            snapshot.sets.insert(k, decode(&v)?);
+        }
+    }
+    if let Some(rows) = read_rows(rtxn, &name("hashes"), legacy)? {
+        found = true;
+        for (k, v) in rows {
+            snapshot.hashes.insert(k, decode(&v)?);
+        }
+    }
+    if let Some(rows) = read_rows(rtxn, &name("sorted_sets"), legacy)? {
+        found = true;
+        for (k, v) in rows {
+            snapshot.sorted_sets.insert(k, decode::<SortedSet>(&v)?);
+        }
+    }
+    if let Some(rows) = read_expirations(rtxn, db_idx, legacy)? {
+        found = true;
+        snapshot.expirations_epoch_ms = rows.into_iter().collect();
+    }
+    Ok(found.then_some(snapshot))
+}
+
+/// Read a single DB's snapshot, falling back to the older string-keyed tables.
+fn read_snapshot_for_db(rtxn: &ReadTransaction, db_idx: usize) -> Result<Snapshot> {
+    if let Some(snapshot) = read_format(rtxn, db_idx, false)? {
+        return Ok(snapshot);
+    }
+    Ok(read_format(rtxn, db_idx, true)?.unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -1721,10 +1955,10 @@ mod tests {
             .lists
             .write()
             .await
-            .insert("l1".into(), vec!["a".into(), "b".into()]);
+            .insert("l1".into(), vec!["a".into(), "b".into()].into());
         server.databases[0].sets.write().await.insert(
             "s1".into(),
-            std::collections::HashSet::from(["x".to_string()]),
+            std::collections::HashSet::from([b"x".to_vec()]),
         );
 
         let snapshots = server.build_all_snapshots().await;
@@ -1736,20 +1970,30 @@ mod tests {
         server2.load_snapshot_from_dir(&dir_path).await.unwrap();
 
         assert_eq!(
-            server2.databases[0].strings.read().await.get("k1").unwrap(),
-            "v1"
+            server2.databases[0]
+                .strings
+                .read()
+                .await
+                .get(b"k1".as_slice())
+                .unwrap(),
+            b"v1"
         );
         assert_eq!(
-            server2.databases[0].lists.read().await.get("l1").unwrap(),
-            &vec!["a".to_string(), "b".to_string()]
+            server2.databases[0]
+                .lists
+                .read()
+                .await
+                .get(b"l1".as_slice())
+                .unwrap(),
+            &vec![b"a".to_vec(), b"b".to_vec()]
         );
         assert!(server2.databases[0]
             .sets
             .read()
             .await
-            .get("s1")
+            .get(b"s1".as_slice())
             .unwrap()
-            .contains("x"));
+            .contains(b"x".as_slice()));
     }
 
     #[tokio::test]
@@ -1797,8 +2041,13 @@ mod tests {
             .insert("k".into(), "v".into());
         let cloned = server.clone();
         assert_eq!(
-            cloned.databases[0].strings.read().await.get("k").unwrap(),
-            "v"
+            cloned.databases[0]
+                .strings
+                .read()
+                .await
+                .get(b"k".as_slice())
+                .unwrap(),
+            b"v"
         );
     }
 
@@ -1813,7 +2062,7 @@ mod tests {
         let snaps = server.build_all_snapshots().await;
         assert_eq!(snaps.len(), 1);
         assert_eq!(snaps[0].0, 0);
-        assert_eq!(snaps[0].1.strings.get("foo").unwrap(), "bar");
+        assert_eq!(snaps[0].1.strings.get(b"foo".as_slice()).unwrap(), b"bar");
     }
 
     #[tokio::test]
@@ -1868,10 +2117,10 @@ mod tests {
         let server = RedisServer::new();
         server.databases[0].hashes.write().await.insert(
             "h1".into(),
-            HashMap::from([("field1".to_string(), "val1".to_string())]),
+            HashMap::from([(b"field1".to_vec(), b"val1".to_vec())]),
         );
         let mut zset = SortedSet::new();
-        zset.insert("member1".to_string(), 1.0);
+        zset.insert(b"member1".to_vec(), 1.0);
         server.databases[0]
             .sorted_sets
             .write()
@@ -1891,17 +2140,17 @@ mod tests {
                 .hashes
                 .read()
                 .await
-                .get("h1")
+                .get(b"h1".as_slice())
                 .unwrap()
-                .get("field1")
+                .get(b"field1".as_slice())
                 .unwrap(),
-            "val1"
+            b"val1"
         );
         assert!(server2.databases[0]
             .sorted_sets
             .read()
             .await
-            .contains_key("z1"));
+            .contains_key(b"z1".as_slice()));
     }
 
     #[tokio::test]
@@ -1932,7 +2181,7 @@ mod tests {
             .expirations
             .read()
             .await
-            .contains_key("k1"));
+            .contains_key(b"k1".as_slice()));
     }
 
     #[tokio::test]
@@ -2104,14 +2353,423 @@ mod tests {
         server2.load_snapshot_from_dir(&dir_path).await.unwrap();
 
         assert_eq!(
-            server2.databases[0].strings.read().await.get("k0").unwrap(),
-            "v0"
+            server2.databases[0]
+                .strings
+                .read()
+                .await
+                .get(b"k0".as_slice())
+                .unwrap(),
+            b"v0"
         );
         assert_eq!(
-            server2.databases[3].strings.read().await.get("k3").unwrap(),
-            "v3"
+            server2.databases[3]
+                .strings
+                .read()
+                .await
+                .get(b"k3".as_slice())
+                .unwrap(),
+            b"v3"
         );
         // DB 1 should be empty
         assert!(server2.databases[1].strings.read().await.is_empty());
+    }
+
+    type Client = Framed<TcpStream, RespParser>;
+
+    async fn start_server(server: RedisServer) -> (Arc<RedisServer>, SocketAddr) {
+        let server = Arc::new(server);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = Arc::clone(&server);
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let srv = srv.clone();
+                tokio::spawn(async move {
+                    let _ = srv.handle_connection(socket).await;
+                });
+            }
+        });
+        (server, addr)
+    }
+
+    async fn client(addr: SocketAddr) -> Client {
+        Framed::new(TcpStream::connect(addr).await.unwrap(), RespParser::new())
+    }
+
+    async fn recv(c: &mut Client) -> RespValue {
+        tokio::time::timeout(Duration::from_secs(5), c.next())
+            .await
+            .expect("timed out waiting for reply")
+            .expect("connection closed")
+            .unwrap()
+    }
+
+    async fn call(c: &mut Client, parts: &[&[u8]]) -> RespValue {
+        let cmd = parts
+            .iter()
+            .map(|p| RespValue::BulkString(Some(p.to_vec())))
+            .collect();
+        c.send(RespValue::Array(Some(cmd))).await.unwrap();
+        recv(c).await
+    }
+
+    fn bulk(b: &[u8]) -> RespValue {
+        RespValue::BulkString(Some(b.to_vec()))
+    }
+
+    fn simple(s: &str) -> RespValue {
+        RespValue::SimpleString(s.to_string())
+    }
+
+    fn is_err(v: &RespValue, prefix: &str) -> bool {
+        matches!(v, RespValue::Error(e) if e.starts_with(prefix))
+    }
+
+    #[tokio::test]
+    async fn test_huge_multibulk_header_does_not_crash() {
+        let (_server, addr) = start_server(RedisServer::new()).await;
+
+        let mut raw = TcpStream::connect(addr).await.unwrap();
+        raw.write_all(b"*4294967295\r\n").await.unwrap();
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), raw.read_to_end(&mut out))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&out).starts_with("-ERR Protocol error"));
+
+        let mut pending = TcpStream::connect(addr).await.unwrap();
+        pending
+            .write_all(b"*2147483647\r\n$4\r\nPING\r\n")
+            .await
+            .unwrap();
+
+        let mut c = client(addr).await;
+        assert_eq!(call(&mut c, &[b"PING"]).await, simple("PONG"));
+    }
+
+    #[tokio::test]
+    async fn test_binary_values_round_trip() {
+        let (_server, addr) = start_server(RedisServer::new()).await;
+        let mut c = client(addr).await;
+        let value: &[u8] = b"\xff\xfe\x00\r\n";
+        assert_eq!(
+            call(&mut c, &[b"SET", b"\xffkey", value]).await,
+            simple("OK")
+        );
+        assert_eq!(call(&mut c, &[b"GET", b"\xffkey"]).await, bulk(value));
+        assert_eq!(
+            call(&mut c, &[b"STRLEN", b"\xffkey"]).await,
+            RespValue::Integer(5)
+        );
+        assert_eq!(
+            call(&mut c, &[b"KEYS", b"*"]).await,
+            RespValue::Array(Some(vec![bulk(b"\xffkey")]))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_expired_keys_are_not_returned() {
+        let (server, addr) = start_server(RedisServer::new()).await;
+        let mut c = client(addr).await;
+        call(&mut c, &[b"SET", b"e", b"v", b"PX", b"50"]).await;
+        call(&mut c, &[b"HSET", b"h", b"f", b"v"]).await;
+        call(&mut c, &[b"PEXPIRE", b"h", b"50"]).await;
+        call(&mut c, &[b"SET", b"idle", b"v", b"PX", b"50"]).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        assert_eq!(
+            call(&mut c, &[b"GET", b"e"]).await,
+            RespValue::BulkString(None)
+        );
+        assert_eq!(
+            call(&mut c, &[b"EXISTS", b"h"]).await,
+            RespValue::Integer(0)
+        );
+        assert_eq!(
+            call(&mut c, &[b"HGET", b"h", b"f"]).await,
+            RespValue::BulkString(None)
+        );
+
+        assert_eq!(server.expire_cycle().await, 1);
+        assert_eq!(call(&mut c, &[b"DBSIZE"]).await, RespValue::Integer(0));
+    }
+
+    #[tokio::test]
+    async fn test_wrongtype_and_single_type_per_key() {
+        let (_server, addr) = start_server(RedisServer::new()).await;
+        let mut c = client(addr).await;
+
+        call(&mut c, &[b"SET", b"k", b"str"]).await;
+        assert!(is_err(
+            &call(&mut c, &[b"LPUSH", b"k", b"a"]).await,
+            "WRONGTYPE"
+        ));
+        assert_eq!(call(&mut c, &[b"GET", b"k"]).await, bulk(b"str"));
+
+        call(&mut c, &[b"LPUSH", b"l", b"a"]).await;
+        assert!(is_err(&call(&mut c, &[b"GET", b"l"]).await, "WRONGTYPE"));
+        assert!(is_err(
+            &call(&mut c, &[b"SADD", b"l", b"m"]).await,
+            "WRONGTYPE"
+        ));
+        assert!(is_err(
+            &call(&mut c, &[b"HGET", b"l", b"f"]).await,
+            "WRONGTYPE"
+        ));
+        assert!(is_err(
+            &call(&mut c, &[b"ZSCORE", b"l", b"m"]).await,
+            "WRONGTYPE"
+        ));
+
+        assert_eq!(call(&mut c, &[b"SET", b"l", b"x"]).await, simple("OK"));
+        assert_eq!(call(&mut c, &[b"TYPE", b"l"]).await, simple("string"));
+        assert!(is_err(&call(&mut c, &[b"LLEN", b"l"]).await, "WRONGTYPE"));
+
+        call(&mut c, &[b"LPUSH", b"dest", b"a"]).await;
+        call(&mut c, &[b"SADD", b"s1", b"m"]).await;
+        assert_eq!(
+            call(&mut c, &[b"SINTERSTORE", b"dest", b"s1"]).await,
+            RespValue::Integer(1)
+        );
+        assert_eq!(call(&mut c, &[b"TYPE", b"dest"]).await, simple("set"));
+        assert_eq!(
+            call(&mut c, &[b"MGET", b"k", b"dest"]).await,
+            RespValue::Array(Some(vec![bulk(b"str"), RespValue::BulkString(None)]))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_select_inside_multi_applies_to_later_commands() {
+        let (_server, addr) = start_server(RedisServer::new()).await;
+        let mut c = client(addr).await;
+        call(&mut c, &[b"MULTI"]).await;
+        call(&mut c, &[b"SELECT", b"1"]).await;
+        call(&mut c, &[b"SET", b"m1", b"x"]).await;
+        assert_eq!(
+            call(&mut c, &[b"EXEC"]).await,
+            RespValue::Array(Some(vec![simple("OK"), simple("OK")]))
+        );
+        assert_eq!(call(&mut c, &[b"GET", b"m1"]).await, bulk(b"x"));
+        call(&mut c, &[b"SELECT", b"0"]).await;
+        assert_eq!(
+            call(&mut c, &[b"GET", b"m1"]).await,
+            RespValue::BulkString(None)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_incr_overflow_is_an_error() {
+        let (_server, addr) = start_server(RedisServer::new()).await;
+        let mut c = client(addr).await;
+        call(&mut c, &[b"SET", b"n", b"9223372036854775807"]).await;
+        assert!(is_err(&call(&mut c, &[b"INCR", b"n"]).await, "ERR"));
+        assert_eq!(
+            call(&mut c, &[b"GET", b"n"]).await,
+            bulk(b"9223372036854775807")
+        );
+        call(&mut c, &[b"HSET", b"h", b"f", b"-9223372036854775808"]).await;
+        assert!(is_err(
+            &call(&mut c, &[b"HINCRBY", b"h", b"f", b"-1"]).await,
+            "ERR"
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_psubscribe_receives_messages() {
+        let (_server, addr) = start_server(RedisServer::new()).await;
+        let mut sub = client(addr).await;
+        let mut publisher = client(addr).await;
+
+        call(&mut sub, &[b"PSUBSCRIBE", b"ch*"]).await;
+        call(&mut sub, &[b"SUBSCRIBE", b"chx"]).await;
+        assert_eq!(
+            call(&mut publisher, &[b"PUBLISH", b"chx", b"\xffhi"]).await,
+            RespValue::Integer(2)
+        );
+        assert_eq!(
+            recv(&mut sub).await,
+            RespValue::Array(Some(vec![bulk(b"message"), bulk(b"chx"), bulk(b"\xffhi")]))
+        );
+        assert_eq!(
+            recv(&mut sub).await,
+            RespValue::Array(Some(vec![
+                bulk(b"pmessage"),
+                bulk(b"ch*"),
+                bulk(b"chx"),
+                bulk(b"\xffhi")
+            ]))
+        );
+        assert_eq!(
+            call(&mut publisher, &[b"PUBSUB", b"NUMPAT"]).await,
+            RespValue::Integer(1)
+        );
+
+        assert!(is_err(
+            &call(&mut sub, &[b"GET", b"k"]).await,
+            "ERR Can't execute"
+        ));
+
+        call(&mut sub, &[b"PUNSUBSCRIBE"]).await;
+        assert_eq!(
+            call(&mut publisher, &[b"PUBLISH", b"chy", b"x"]).await,
+            RespValue::Integer(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bitmaps_survive_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_path = dir.path().to_str().unwrap().to_string();
+        let (server, addr) = start_server(RedisServer::new()).await;
+        let mut c = client(addr).await;
+        call(&mut c, &[b"SETBIT", b"bm", b"3", b"1"]).await;
+        call(&mut c, &[b"SET", b"t", b"v", b"PX", b"60000"]).await;
+        assert_eq!(call(&mut c, &[b"GET", b"bm"]).await, bulk(b"\x10"));
+
+        let snapshots = server.build_all_snapshots().await;
+        RedisServer::persist_snapshot_to_dir(&dir_path, snapshots)
+            .await
+            .unwrap();
+
+        let restarted = RedisServer::new();
+        restarted.load_snapshot_from_dir(&dir_path).await.unwrap();
+        let (_server2, addr2) = start_server(restarted).await;
+        let mut c2 = client(addr2).await;
+        assert_eq!(
+            call(&mut c2, &[b"GETBIT", b"bm", b"3"]).await,
+            RespValue::Integer(1)
+        );
+        match call(&mut c2, &[b"PTTL", b"t"]).await {
+            RespValue::Integer(ms) => assert!(ms > 59_000 && ms <= 60_000, "pttl {}", ms),
+            other => panic!("unexpected {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_watch_aborts_exec_when_key_changes() {
+        let (_server, addr) = start_server(RedisServer::new()).await;
+        let mut a = client(addr).await;
+        let mut b = client(addr).await;
+
+        call(&mut a, &[b"SET", b"k", b"1"]).await;
+        call(&mut a, &[b"WATCH", b"k"]).await;
+        call(&mut b, &[b"SET", b"k", b"2"]).await;
+        call(&mut a, &[b"MULTI"]).await;
+        call(&mut a, &[b"SET", b"k", b"3"]).await;
+        assert_eq!(call(&mut a, &[b"EXEC"]).await, RespValue::Array(None));
+        assert_eq!(call(&mut a, &[b"GET", b"k"]).await, bulk(b"2"));
+
+        call(&mut a, &[b"WATCH", b"k"]).await;
+        call(&mut b, &[b"SET", b"other", b"x"]).await;
+        call(&mut a, &[b"MULTI"]).await;
+        call(&mut a, &[b"SET", b"k", b"3"]).await;
+        assert_eq!(
+            call(&mut a, &[b"EXEC"]).await,
+            RespValue::Array(Some(vec![simple("OK")]))
+        );
+
+        call(&mut a, &[b"WATCH", b"k"]).await;
+        call(&mut b, &[b"FLUSHALL"]).await;
+        call(&mut a, &[b"MULTI"]).await;
+        call(&mut a, &[b"SET", b"k", b"4"]).await;
+        assert_eq!(call(&mut a, &[b"EXEC"]).await, RespValue::Array(None));
+    }
+
+    #[tokio::test]
+    async fn test_exec_aborts_after_queue_error() {
+        let (_server, addr) = start_server(RedisServer::new()).await;
+        let mut c = client(addr).await;
+        call(&mut c, &[b"MULTI"]).await;
+        assert!(is_err(
+            &call(&mut c, &[b"NOSUCHCMD"]).await,
+            "ERR unknown command"
+        ));
+        assert_eq!(call(&mut c, &[b"SET", b"a", b"1"]).await, simple("QUEUED"));
+        assert!(is_err(&call(&mut c, &[b"EXEC"]).await, "EXECABORT"));
+        assert_eq!(
+            call(&mut c, &[b"GET", b"a"]).await,
+            RespValue::BulkString(None)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_exec_is_atomic() {
+        let (_server, addr) = start_server(RedisServer::new()).await;
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            tasks.push(tokio::spawn(async move {
+                let mut c = client(addr).await;
+                for _ in 0..25 {
+                    call(&mut c, &[b"MULTI"]).await;
+                    call(&mut c, &[b"INCR", b"counter"]).await;
+                    call(&mut c, &[b"INCR", b"counter"]).await;
+                    match call(&mut c, &[b"EXEC"]).await {
+                        RespValue::Array(Some(r)) => match (&r[0], &r[1]) {
+                            (RespValue::Integer(x), RespValue::Integer(y)) => {
+                                assert_eq!(*y, x + 1, "transaction interleaved")
+                            }
+                            other => panic!("unexpected {:?}", other),
+                        },
+                        other => panic!("unexpected {:?}", other),
+                    }
+                }
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        let mut c = client(addr).await;
+        assert_eq!(call(&mut c, &[b"GET", b"counter"]).await, bulk(b"800"));
+    }
+
+    #[tokio::test]
+    async fn test_errors_do_not_close_connection() {
+        let (_server, addr) = start_server(RedisServer::new()).await;
+        let mut c = client(addr).await;
+        call(&mut c, &[b"SET", b"k", b"v"]).await;
+        assert!(is_err(&call(&mut c, &[b"INCR", b"k"]).await, "ERR"));
+        assert!(is_err(
+            &call(&mut c, &[b"LPUSH", b"k", b"x"]).await,
+            "WRONGTYPE"
+        ));
+        assert!(is_err(
+            &call(&mut c, &[b"EXPIRE", b"k", b"9223372036854775807"]).await,
+            "ERR"
+        ));
+        assert!(is_err(
+            &call(&mut c, &[b"SETRANGE", b"k", b"-1", b"x"]).await,
+            "ERR"
+        ));
+        assert_eq!(call(&mut c, &[b"PING"]).await, simple("PONG"));
+    }
+
+    #[tokio::test]
+    async fn test_requirepass() {
+        let server = RedisServer::new().with_requirepass(Some("hunter2".to_string()));
+        let (_server, addr) = start_server(server).await;
+        let mut c = client(addr).await;
+        assert!(is_err(&call(&mut c, &[b"GET", b"k"]).await, "NOAUTH"));
+        assert!(is_err(
+            &call(&mut c, &[b"AUTH", b"nope"]).await,
+            "WRONGPASS"
+        ));
+        assert!(is_err(
+            &call(&mut c, &[b"AUTH", b"admin", b"hunter2"]).await,
+            "WRONGPASS"
+        ));
+        assert_eq!(call(&mut c, &[b"AUTH", b"hunter2"]).await, simple("OK"));
+        assert_eq!(call(&mut c, &[b"PING"]).await, simple("PONG"));
+        assert_eq!(call(&mut c, &[b"RESET"]).await, simple("RESET"));
+        assert!(is_err(&call(&mut c, &[b"PING"]).await, "NOAUTH"));
+        assert_eq!(
+            call(&mut c, &[b"AUTH", b"default", b"hunter2"]).await,
+            simple("OK")
+        );
+
+        let (_open, addr) = start_server(RedisServer::new()).await;
+        let mut c = client(addr).await;
+        assert!(is_err(&call(&mut c, &[b"AUTH", b"x"]).await, "ERR AUTH"));
+        assert_eq!(call(&mut c, &[b"PING"]).await, simple("PONG"));
     }
 }

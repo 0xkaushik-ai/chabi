@@ -1,132 +1,259 @@
-use crate::commands::CommandHandler;
+use crate::commands::sorted_set::SortedSet;
+use crate::commands::{arg_bytes, arg_str, bulk, glob_match, CommandHandler};
 use crate::resp::RespValue;
 use crate::storage::DataStore;
 use crate::Result;
 use async_trait::async_trait;
-use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{RwLockReadGuard, RwLockWriteGuard};
 
-fn extract_string(val: &RespValue) -> Option<String> {
-    match val {
-        RespValue::BulkString(Some(bytes)) => Some(String::from_utf8_lossy(bytes).to_string()),
-        _ => None,
+type Map<V> = HashMap<Vec<u8>, V>;
+
+/// A value of any type, used to move or copy keys between names.
+enum Value {
+    String(Vec<u8>),
+    List(VecDeque<Vec<u8>>),
+    Set(HashSet<Vec<u8>>),
+    Hash(HashMap<Vec<u8>, Vec<u8>>),
+    ZSet(SortedSet),
+    Hll(Vec<u8>),
+}
+
+/// Read access to every typed store.
+struct KeyspaceRead<'a> {
+    strings: RwLockReadGuard<'a, Map<Vec<u8>>>,
+    lists: RwLockReadGuard<'a, Map<VecDeque<Vec<u8>>>>,
+    sets: RwLockReadGuard<'a, Map<HashSet<Vec<u8>>>>,
+    hashes: RwLockReadGuard<'a, Map<HashMap<Vec<u8>, Vec<u8>>>>,
+    sorted_sets: RwLockReadGuard<'a, Map<SortedSet>>,
+    hll: RwLockReadGuard<'a, Map<Vec<u8>>>,
+}
+
+impl<'a> KeyspaceRead<'a> {
+    async fn lock(store: &'a DataStore) -> KeyspaceRead<'a> {
+        KeyspaceRead {
+            strings: store.strings.read().await,
+            lists: store.lists.read().await,
+            sets: store.sets.read().await,
+            hashes: store.hashes.read().await,
+            sorted_sets: store.sorted_sets.read().await,
+            hll: store.hll.read().await,
+        }
+    }
+
+    fn type_name(&self, key: &[u8]) -> &'static str {
+        if self.strings.contains_key(key) || self.hll.contains_key(key) {
+            "string"
+        } else if self.lists.contains_key(key) {
+            "list"
+        } else if self.sets.contains_key(key) {
+            "set"
+        } else if self.hashes.contains_key(key) {
+            "hash"
+        } else if self.sorted_sets.contains_key(key) {
+            "zset"
+        } else {
+            "none"
+        }
+    }
+
+    fn contains(&self, key: &[u8]) -> bool {
+        self.type_name(key) != "none"
+    }
+
+    /// All keys across every type, deduplicated and in byte order.
+    fn all_keys(&self) -> BTreeSet<&Vec<u8>> {
+        self.strings
+            .keys()
+            .chain(self.lists.keys())
+            .chain(self.sets.keys())
+            .chain(self.hashes.keys())
+            .chain(self.sorted_sets.keys())
+            .chain(self.hll.keys())
+            .collect()
     }
 }
 
-fn glob_match(pattern: &str, value: &str) -> bool {
-    let p = pattern.as_bytes();
-    let v = value.as_bytes();
-    glob_match_bytes(p, 0, v, 0)
+/// Write access to every typed store plus the expiration table.
+struct KeyspaceWrite<'a> {
+    strings: RwLockWriteGuard<'a, Map<Vec<u8>>>,
+    lists: RwLockWriteGuard<'a, Map<VecDeque<Vec<u8>>>>,
+    sets: RwLockWriteGuard<'a, Map<HashSet<Vec<u8>>>>,
+    hashes: RwLockWriteGuard<'a, Map<HashMap<Vec<u8>, Vec<u8>>>>,
+    sorted_sets: RwLockWriteGuard<'a, Map<SortedSet>>,
+    hll: RwLockWriteGuard<'a, Map<Vec<u8>>>,
+    expirations: RwLockWriteGuard<'a, Map<Instant>>,
 }
 
-fn glob_match_bytes(p: &[u8], pi: usize, v: &[u8], vi: usize) -> bool {
-    if pi == p.len() {
-        return vi == v.len();
-    }
-    match p[pi] {
-        b'*' => {
-            // Try matching zero or more characters
-            for i in vi..=v.len() {
-                if glob_match_bytes(p, pi + 1, v, i) {
-                    return true;
-                }
-            }
-            false
-        }
-        b'?' => {
-            if vi < v.len() {
-                glob_match_bytes(p, pi + 1, v, vi + 1)
-            } else {
-                false
-            }
-        }
-        b'[' => {
-            if vi >= v.len() {
-                return false;
-            }
-            let mut negate = false;
-            let mut pi2 = pi + 1;
-            if pi2 < p.len() && p[pi2] == b'^' {
-                negate = true;
-                pi2 += 1;
-            }
-            let mut matched = false;
-            while pi2 < p.len() && p[pi2] != b']' {
-                if pi2 + 2 < p.len() && p[pi2 + 1] == b'-' {
-                    if v[vi] >= p[pi2] && v[vi] <= p[pi2 + 2] {
-                        matched = true;
-                    }
-                    pi2 += 3;
-                } else {
-                    if v[vi] == p[pi2] {
-                        matched = true;
-                    }
-                    pi2 += 1;
-                }
-            }
-            if pi2 < p.len() {
-                pi2 += 1; // skip ']'
-            }
-            if matched != negate {
-                glob_match_bytes(p, pi2, v, vi + 1)
-            } else {
-                false
-            }
-        }
-        b'\\' => {
-            if pi + 1 < p.len() && vi < v.len() && p[pi + 1] == v[vi] {
-                glob_match_bytes(p, pi + 2, v, vi + 1)
-            } else {
-                false
-            }
-        }
-        c => {
-            if vi < v.len() && c == v[vi] {
-                glob_match_bytes(p, pi + 1, v, vi + 1)
-            } else {
-                false
-            }
+impl<'a> KeyspaceWrite<'a> {
+    async fn lock(store: &'a DataStore) -> KeyspaceWrite<'a> {
+        KeyspaceWrite {
+            strings: store.strings.write().await,
+            lists: store.lists.write().await,
+            sets: store.sets.write().await,
+            hashes: store.hashes.write().await,
+            sorted_sets: store.sorted_sets.write().await,
+            hll: store.hll.write().await,
+            expirations: store.expirations.write().await,
         }
     }
+
+    fn contains(&self, key: &[u8]) -> bool {
+        self.strings.contains_key(key)
+            || self.lists.contains_key(key)
+            || self.sets.contains_key(key)
+            || self.hashes.contains_key(key)
+            || self.sorted_sets.contains_key(key)
+            || self.hll.contains_key(key)
+    }
+
+    fn get_cloned(&self, key: &[u8]) -> Option<Value> {
+        if let Some(v) = self.strings.get(key) {
+            Some(Value::String(v.clone()))
+        } else if let Some(v) = self.lists.get(key) {
+            Some(Value::List(v.clone()))
+        } else if let Some(v) = self.sets.get(key) {
+            Some(Value::Set(v.clone()))
+        } else if let Some(v) = self.hashes.get(key) {
+            Some(Value::Hash(v.clone()))
+        } else if let Some(v) = self.sorted_sets.get(key) {
+            Some(Value::ZSet(v.clone()))
+        } else {
+            self.hll.get(key).map(|v| Value::Hll(v.clone()))
+        }
+    }
+
+    /// Remove the value (of whatever type) without touching its TTL.
+    fn take_value(&mut self, key: &[u8]) -> Option<Value> {
+        let mut taken = None;
+        if let Some(v) = self.strings.remove(key) {
+            taken = Some(Value::String(v));
+        }
+        if let Some(v) = self.lists.remove(key) {
+            taken = Some(Value::List(v));
+        }
+        if let Some(v) = self.sets.remove(key) {
+            taken = Some(Value::Set(v));
+        }
+        if let Some(v) = self.hashes.remove(key) {
+            taken = Some(Value::Hash(v));
+        }
+        if let Some(v) = self.sorted_sets.remove(key) {
+            taken = Some(Value::ZSet(v));
+        }
+        if let Some(v) = self.hll.remove(key) {
+            taken = Some(Value::Hll(v));
+        }
+        taken
+    }
+
+    fn put_value(&mut self, key: Vec<u8>, value: Value) {
+        match value {
+            Value::String(v) => {
+                self.strings.insert(key, v);
+            }
+            Value::List(v) => {
+                self.lists.insert(key, v);
+            }
+            Value::Set(v) => {
+                self.sets.insert(key, v);
+            }
+            Value::Hash(v) => {
+                self.hashes.insert(key, v);
+            }
+            Value::ZSet(v) => {
+                self.sorted_sets.insert(key, v);
+            }
+            Value::Hll(v) => {
+                self.hll.insert(key, v);
+            }
+        }
+    }
+
+    /// Delete the key and its TTL. Returns whether it existed.
+    fn remove(&mut self, key: &[u8]) -> bool {
+        self.expirations.remove(key);
+        self.take_value(key).is_some()
+    }
+
+    /// Set `dest` to `value`, replacing any existing value and TTL with `ttl`.
+    fn overwrite(&mut self, dest: Vec<u8>, value: Value, ttl: Option<Instant>) {
+        self.remove(&dest);
+        if let Some(deadline) = ttl {
+            self.expirations.insert(dest.clone(), deadline);
+        }
+        self.put_value(dest, value);
+    }
 }
 
-fn key_exists_in_any(
-    key: &str,
-    strings: &HashMap<String, String>,
-    lists: &HashMap<String, Vec<String>>,
-    sets: &HashMap<String, HashSet<String>>,
-    hashes: &HashMap<String, HashMap<String, String>>,
-) -> bool {
-    strings.contains_key(key)
-        || lists.contains_key(key)
-        || sets.contains_key(key)
-        || hashes.contains_key(key)
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
 }
 
-fn key_type_str_extended(
-    key: &str,
-    strings: &HashMap<String, String>,
-    lists: &HashMap<String, Vec<String>>,
-    sets: &HashMap<String, HashSet<String>>,
-    hashes: &HashMap<String, HashMap<String, String>>,
-    sorted_sets: &HashMap<String, crate::commands::sorted_set::SortedSet>,
-    hll: &HashMap<String, Vec<u8>>,
-) -> &'static str {
-    if strings.contains_key(key) {
-        "string"
-    } else if lists.contains_key(key) {
-        "list"
-    } else if sets.contains_key(key) {
-        "set"
-    } else if hashes.contains_key(key) {
-        "hash"
-    } else if sorted_sets.contains_key(key) {
-        "zset"
-    } else if hll.contains_key(key) {
-        "string"
+/// Shared implementation of EXPIRE, PEXPIRE, EXPIREAT and PEXPIREAT.
+/// `unit_ms` is 1000 for second-based commands and 1 for millisecond-based ones.
+async fn expire_generic(
+    store: &DataStore,
+    args: &[RespValue],
+    name: &str,
+    unit_ms: i64,
+    absolute: bool,
+) -> RespValue {
+    if args.len() != 2 {
+        return RespValue::Error(format!(
+            "ERR wrong number of arguments for '{}' command",
+            name
+        ));
+    }
+    let key = match arg_bytes(&args[0]) {
+        Some(k) => k,
+        None => return RespValue::Error("ERR invalid key".to_string()),
+    };
+    let value: i64 = match arg_str(&args[1]).and_then(|s| s.parse().ok()) {
+        Some(v) if !absolute || v >= 0 => v,
+        _ => return RespValue::Error("ERR value is not an integer or out of range".to_string()),
+    };
+    let invalid = || RespValue::Error(format!("ERR invalid expire time in '{}' command", name));
+
+    let ms = match value.checked_mul(unit_ms) {
+        Some(ms) => ms,
+        None => return invalid(),
+    };
+    let now_ms = now_epoch_ms();
+    let at_ms = if absolute {
+        ms
     } else {
-        "none"
+        match now_ms.checked_add(ms) {
+            Some(at) => at,
+            None => return invalid(),
+        }
+    };
+    let deadline = if at_ms <= now_ms {
+        None
+    } else {
+        match Instant::now().checked_add(Duration::from_millis((at_ms - now_ms) as u64)) {
+            Some(d) => Some(d),
+            None => return invalid(),
+        }
+    };
+
+    let mut ks = KeyspaceWrite::lock(store).await;
+    if !ks.contains(&key) {
+        return RespValue::Integer(0);
     }
+    match deadline {
+        Some(d) => {
+            ks.expirations.insert(key, d);
+        }
+        None => {
+            ks.remove(&key);
+        }
+    }
+    RespValue::Integer(1)
 }
 
 // --- KEYS (cross-type with glob support) ---
@@ -150,34 +277,17 @@ impl CommandHandler for KeysCommand {
                 "ERR wrong number of arguments for 'keys' command".to_string(),
             ));
         }
-        let pattern = match extract_string(&args[0]) {
+        let pattern = match arg_bytes(&args[0]) {
             Some(p) => p,
             None => return Ok(RespValue::Error("ERR invalid pattern".to_string())),
         };
 
-        let strings = self.store.strings.read().await;
-        let lists = self.store.lists.read().await;
-        let sets = self.store.sets.read().await;
-        let hashes = self.store.hashes.read().await;
-
-        let mut all_keys: HashSet<&String> = HashSet::new();
-        for k in strings.keys() {
-            all_keys.insert(k);
-        }
-        for k in lists.keys() {
-            all_keys.insert(k);
-        }
-        for k in sets.keys() {
-            all_keys.insert(k);
-        }
-        for k in hashes.keys() {
-            all_keys.insert(k);
-        }
-
-        let filtered: Vec<RespValue> = all_keys
+        let ks = KeyspaceRead::lock(&self.store).await;
+        let filtered: Vec<RespValue> = ks
+            .all_keys()
             .into_iter()
             .filter(|k| glob_match(&pattern, k))
-            .map(|k| RespValue::BulkString(Some(k.as_bytes().to_vec())))
+            .map(|k| bulk(k.clone()))
             .collect();
 
         Ok(RespValue::Array(Some(filtered)))
@@ -205,37 +315,27 @@ impl CommandHandler for TTLCommand {
                 "ERR wrong number of arguments for 'ttl' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
 
         let now = Instant::now();
-        {
-            let exps = self.store.expirations.read().await;
-            if let Some(&deadline) = exps.get(&key) {
-                if deadline <= now {
-                    drop(exps);
-                    let mut exps_w = self.store.expirations.write().await;
-                    exps_w.remove(&key);
-                    drop(exps_w);
-                    self.store.strings.write().await.remove(&key);
-                    self.store.lists.write().await.remove(&key);
-                    self.store.sets.write().await.remove(&key);
-                    self.store.hashes.write().await.remove(&key);
-                    return Ok(RespValue::Integer(-2));
-                } else {
-                    let remaining = deadline.saturating_duration_since(now).as_secs() as i64;
-                    return Ok(RespValue::Integer(remaining.max(0)));
+        let deadline = self.store.expirations.read().await.get(&key).copied();
+        if let Some(deadline) = deadline {
+            if deadline <= now {
+                let mut ks = KeyspaceWrite::lock(&self.store).await;
+                if ks.expirations.get(&key).is_some_and(|d| *d <= now) {
+                    ks.remove(&key);
                 }
+                return Ok(RespValue::Integer(-2));
+            } else {
+                let remaining = deadline.saturating_duration_since(now).as_secs() as i64;
+                return Ok(RespValue::Integer(remaining.max(0)));
             }
         }
 
-        let strings = self.store.strings.read().await;
-        let lists = self.store.lists.read().await;
-        let sets = self.store.sets.read().await;
-        let hashes = self.store.hashes.read().await;
-        if key_exists_in_any(&key, &strings, &lists, &sets, &hashes) {
+        if KeyspaceRead::lock(&self.store).await.contains(&key) {
             Ok(RespValue::Integer(-1))
         } else {
             Ok(RespValue::Integer(-2))
@@ -264,13 +364,13 @@ impl CommandHandler for PTTLCommand {
                 "ERR wrong number of arguments for 'pttl' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
         let now = Instant::now();
-        let exps = self.store.expirations.read().await;
-        if let Some(&deadline) = exps.get(&key) {
+        let deadline = self.store.expirations.read().await.get(&key).copied();
+        if let Some(deadline) = deadline {
             if deadline <= now {
                 return Ok(RespValue::Integer(-2));
             } else {
@@ -278,12 +378,7 @@ impl CommandHandler for PTTLCommand {
                 return Ok(RespValue::Integer(remaining.max(0)));
             }
         }
-        drop(exps);
-        let strings = self.store.strings.read().await;
-        let lists = self.store.lists.read().await;
-        let sets = self.store.sets.read().await;
-        let hashes = self.store.hashes.read().await;
-        if key_exists_in_any(&key, &strings, &lists, &sets, &hashes) {
+        if KeyspaceRead::lock(&self.store).await.contains(&key) {
             Ok(RespValue::Integer(-1))
         } else {
             Ok(RespValue::Integer(-2))
@@ -307,53 +402,7 @@ impl ExpireCommand {
 #[async_trait]
 impl CommandHandler for ExpireCommand {
     async fn execute(&self, args: Vec<RespValue>) -> Result<RespValue> {
-        if args.len() != 2 {
-            return Ok(RespValue::Error(
-                "ERR wrong number of arguments for 'expire' command".to_string(),
-            ));
-        }
-        let key = match extract_string(&args[0]) {
-            Some(k) => k,
-            None => return Ok(RespValue::Error("ERR invalid key".to_string())),
-        };
-        let seconds: i64 = match extract_string(&args[1]).and_then(|s| s.parse().ok()) {
-            Some(v) => v,
-            None => {
-                return Ok(RespValue::Error(
-                    "ERR value is not an integer or out of range".to_string(),
-                ))
-            }
-        };
-
-        let strings = self.store.strings.read().await;
-        let lists = self.store.lists.read().await;
-        let sets = self.store.sets.read().await;
-        let hashes = self.store.hashes.read().await;
-        let exists = key_exists_in_any(&key, &strings, &lists, &sets, &hashes);
-        drop(strings);
-        drop(lists);
-        drop(sets);
-        drop(hashes);
-
-        if !exists {
-            return Ok(RespValue::Integer(0));
-        }
-
-        if seconds <= 0 {
-            let mut exps = self.store.expirations.write().await;
-            exps.remove(&key);
-            drop(exps);
-            self.store.strings.write().await.remove(&key);
-            self.store.lists.write().await.remove(&key);
-            self.store.sets.write().await.remove(&key);
-            self.store.hashes.write().await.remove(&key);
-            return Ok(RespValue::Integer(1));
-        }
-
-        let deadline = Instant::now() + Duration::from_secs(seconds as u64);
-        let mut exps = self.store.expirations.write().await;
-        exps.insert(key, deadline);
-        Ok(RespValue::Integer(1))
+        Ok(expire_generic(&self.store, &args, "expire", 1000, false).await)
     }
 }
 
@@ -373,50 +422,7 @@ impl PExpireCommand {
 #[async_trait]
 impl CommandHandler for PExpireCommand {
     async fn execute(&self, args: Vec<RespValue>) -> Result<RespValue> {
-        if args.len() != 2 {
-            return Ok(RespValue::Error(
-                "ERR wrong number of arguments for 'pexpire' command".to_string(),
-            ));
-        }
-        let key = match extract_string(&args[0]) {
-            Some(k) => k,
-            None => return Ok(RespValue::Error("ERR invalid key".to_string())),
-        };
-        let ms: i64 = match extract_string(&args[1]).and_then(|s| s.parse().ok()) {
-            Some(v) => v,
-            None => {
-                return Ok(RespValue::Error(
-                    "ERR value is not an integer or out of range".to_string(),
-                ))
-            }
-        };
-
-        let strings = self.store.strings.read().await;
-        let lists = self.store.lists.read().await;
-        let sets = self.store.sets.read().await;
-        let hashes = self.store.hashes.read().await;
-        let exists = key_exists_in_any(&key, &strings, &lists, &sets, &hashes);
-        drop(strings);
-        drop(lists);
-        drop(sets);
-        drop(hashes);
-
-        if !exists {
-            return Ok(RespValue::Integer(0));
-        }
-
-        if ms <= 0 {
-            self.store.expirations.write().await.remove(&key);
-            self.store.strings.write().await.remove(&key);
-            self.store.lists.write().await.remove(&key);
-            self.store.sets.write().await.remove(&key);
-            self.store.hashes.write().await.remove(&key);
-            return Ok(RespValue::Integer(1));
-        }
-
-        let deadline = Instant::now() + Duration::from_millis(ms as u64);
-        self.store.expirations.write().await.insert(key, deadline);
-        Ok(RespValue::Integer(1))
+        Ok(expire_generic(&self.store, &args, "pexpire", 1, false).await)
     }
 }
 
@@ -436,54 +442,7 @@ impl ExpireAtCommand {
 #[async_trait]
 impl CommandHandler for ExpireAtCommand {
     async fn execute(&self, args: Vec<RespValue>) -> Result<RespValue> {
-        if args.len() != 2 {
-            return Ok(RespValue::Error(
-                "ERR wrong number of arguments for 'expireat' command".to_string(),
-            ));
-        }
-        let key = match extract_string(&args[0]) {
-            Some(k) => k,
-            None => return Ok(RespValue::Error("ERR invalid key".to_string())),
-        };
-        let timestamp: u64 = match extract_string(&args[1]).and_then(|s| s.parse().ok()) {
-            Some(v) => v,
-            None => {
-                return Ok(RespValue::Error(
-                    "ERR value is not an integer or out of range".to_string(),
-                ))
-            }
-        };
-        let strings = self.store.strings.read().await;
-        let lists = self.store.lists.read().await;
-        let sets = self.store.sets.read().await;
-        let hashes = self.store.hashes.read().await;
-        let exists = key_exists_in_any(&key, &strings, &lists, &sets, &hashes);
-        drop(strings);
-        drop(lists);
-        drop(sets);
-        drop(hashes);
-        if !exists {
-            return Ok(RespValue::Integer(0));
-        }
-        let now_epoch = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        if timestamp <= now_epoch {
-            self.store.expirations.write().await.remove(&key);
-            self.store.strings.write().await.remove(&key);
-            self.store.lists.write().await.remove(&key);
-            self.store.sets.write().await.remove(&key);
-            self.store.hashes.write().await.remove(&key);
-            return Ok(RespValue::Integer(1));
-        }
-        let delta = Duration::from_secs(timestamp - now_epoch);
-        self.store
-            .expirations
-            .write()
-            .await
-            .insert(key, Instant::now() + delta);
-        Ok(RespValue::Integer(1))
+        Ok(expire_generic(&self.store, &args, "expireat", 1000, true).await)
     }
 }
 
@@ -503,54 +462,7 @@ impl PExpireAtCommand {
 #[async_trait]
 impl CommandHandler for PExpireAtCommand {
     async fn execute(&self, args: Vec<RespValue>) -> Result<RespValue> {
-        if args.len() != 2 {
-            return Ok(RespValue::Error(
-                "ERR wrong number of arguments for 'pexpireat' command".to_string(),
-            ));
-        }
-        let key = match extract_string(&args[0]) {
-            Some(k) => k,
-            None => return Ok(RespValue::Error("ERR invalid key".to_string())),
-        };
-        let ts_ms: u64 = match extract_string(&args[1]).and_then(|s| s.parse().ok()) {
-            Some(v) => v,
-            None => {
-                return Ok(RespValue::Error(
-                    "ERR value is not an integer or out of range".to_string(),
-                ))
-            }
-        };
-        let strings = self.store.strings.read().await;
-        let lists = self.store.lists.read().await;
-        let sets = self.store.sets.read().await;
-        let hashes = self.store.hashes.read().await;
-        let exists = key_exists_in_any(&key, &strings, &lists, &sets, &hashes);
-        drop(strings);
-        drop(lists);
-        drop(sets);
-        drop(hashes);
-        if !exists {
-            return Ok(RespValue::Integer(0));
-        }
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-        if ts_ms <= now_ms {
-            self.store.expirations.write().await.remove(&key);
-            self.store.strings.write().await.remove(&key);
-            self.store.lists.write().await.remove(&key);
-            self.store.sets.write().await.remove(&key);
-            self.store.hashes.write().await.remove(&key);
-            return Ok(RespValue::Integer(1));
-        }
-        let delta = Duration::from_millis(ts_ms - now_ms);
-        self.store
-            .expirations
-            .write()
-            .await
-            .insert(key, Instant::now() + delta);
-        Ok(RespValue::Integer(1))
+        Ok(expire_generic(&self.store, &args, "pexpireat", 1, true).await)
     }
 }
 
@@ -575,23 +487,26 @@ impl CommandHandler for RenameCommand {
                 "ERR wrong number of arguments for 'rename' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let newkey = match extract_string(&args[1]) {
+        let newkey = match arg_bytes(&args[1]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid newkey".to_string())),
         };
-        let mut store = self.store.strings.write().await;
-        match store.remove(&key) {
+        let mut ks = KeyspaceWrite::lock(&self.store).await;
+        if key == newkey {
+            return if ks.contains(&key) {
+                Ok(RespValue::SimpleString("OK".to_string()))
+            } else {
+                Ok(RespValue::Error("ERR no such key".to_string()))
+            };
+        }
+        match ks.take_value(&key) {
             Some(value) => {
-                store.insert(newkey.clone(), value);
-                drop(store);
-                let mut exps = self.store.expirations.write().await;
-                if let Some(deadline) = exps.remove(&key) {
-                    exps.insert(newkey, deadline);
-                }
+                let ttl = ks.expirations.remove(&key);
+                ks.overwrite(newkey, value, ttl);
                 Ok(RespValue::SimpleString("OK".to_string()))
             }
             None => Ok(RespValue::Error("ERR no such key".to_string())),
@@ -620,27 +535,24 @@ impl CommandHandler for RenameNxCommand {
                 "ERR wrong number of arguments for 'renamenx' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let newkey = match extract_string(&args[1]) {
+        let newkey = match arg_bytes(&args[1]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid newkey".to_string())),
         };
-        let mut store = self.store.strings.write().await;
-        if !store.contains_key(&key) {
+        let mut ks = KeyspaceWrite::lock(&self.store).await;
+        if !ks.contains(&key) {
             return Ok(RespValue::Error("ERR no such key".to_string()));
         }
-        if store.contains_key(&newkey) {
+        if ks.contains(&newkey) {
             return Ok(RespValue::Integer(0));
         }
-        let value = store.remove(&key).unwrap();
-        store.insert(newkey.clone(), value);
-        drop(store);
-        let mut exps = self.store.expirations.write().await;
-        if let Some(deadline) = exps.remove(&key) {
-            exps.insert(newkey, deadline);
+        if let Some(value) = ks.take_value(&key) {
+            let ttl = ks.expirations.remove(&key);
+            ks.overwrite(newkey, value, ttl);
         }
         Ok(RespValue::Integer(1))
     }
@@ -667,17 +579,11 @@ impl CommandHandler for TypeCommand {
                 "ERR wrong number of arguments for 'type' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let strings = self.store.strings.read().await;
-        let lists = self.store.lists.read().await;
-        let sets = self.store.sets.read().await;
-        let hashes = self.store.hashes.read().await;
-        let sorted_sets = self.store.sorted_sets.read().await;
-        let hll = self.store.hll.read().await;
-        let t = key_type_str_extended(&key, &strings, &lists, &sets, &hashes, &sorted_sets, &hll);
+        let t = KeyspaceRead::lock(&self.store).await.type_name(&key);
         Ok(RespValue::SimpleString(t.to_string()))
     }
 }
@@ -703,7 +609,7 @@ impl CommandHandler for PersistCommand {
                 "ERR wrong number of arguments for 'persist' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
@@ -738,43 +644,13 @@ impl CommandHandler for UnlinkCommand {
             ));
         }
         let mut deleted = 0i64;
-        let mut strings = self.store.strings.write().await;
-        let mut lists = self.store.lists.write().await;
-        let mut sets = self.store.sets.write().await;
-        let mut hashes = self.store.hashes.write().await;
-        let mut sorted_sets = self.store.sorted_sets.write().await;
-        let mut hll = self.store.hll.write().await;
-        let mut bitmaps = self.store.bitmaps.write().await;
-        let mut exps = self.store.expirations.write().await;
+        let mut ks = KeyspaceWrite::lock(&self.store).await;
         for arg in &args {
-            let key = match extract_string(arg) {
+            let key = match arg_bytes(arg) {
                 Some(k) => k,
                 None => continue,
             };
-            let mut found = false;
-            if strings.remove(&key).is_some() {
-                found = true;
-            }
-            if lists.remove(&key).is_some() {
-                found = true;
-            }
-            if sets.remove(&key).is_some() {
-                found = true;
-            }
-            if hashes.remove(&key).is_some() {
-                found = true;
-            }
-            if sorted_sets.remove(&key).is_some() {
-                found = true;
-            }
-            if hll.remove(&key).is_some() {
-                found = true;
-            }
-            if bitmaps.remove(&key).is_some() {
-                found = true;
-            }
-            if found {
-                exps.remove(&key);
+            if ks.remove(&key) {
                 deleted += 1;
             }
         }
@@ -798,22 +674,13 @@ impl RandomKeyCommand {
 #[async_trait]
 impl CommandHandler for RandomKeyCommand {
     async fn execute(&self, _args: Vec<RespValue>) -> Result<RespValue> {
-        use rand::seq::SliceRandom;
-        let strings = self.store.strings.read().await;
-        let lists = self.store.lists.read().await;
-        let sets = self.store.sets.read().await;
-        let hashes = self.store.hashes.read().await;
-        let mut all_keys: Vec<&String> = Vec::new();
-        all_keys.extend(strings.keys());
-        all_keys.extend(lists.keys());
-        all_keys.extend(sets.keys());
-        all_keys.extend(hashes.keys());
-        if all_keys.is_empty() {
-            return Ok(RespValue::BulkString(None));
-        }
+        use rand::seq::IteratorRandom;
+        let ks = KeyspaceRead::lock(&self.store).await;
         let mut rng = rand::thread_rng();
-        let key = all_keys.choose(&mut rng).unwrap();
-        Ok(RespValue::BulkString(Some(key.as_bytes().to_vec())))
+        match ks.all_keys().into_iter().choose(&mut rng) {
+            Some(key) => Ok(bulk(key.clone())),
+            None => Ok(RespValue::BulkString(None)),
+        }
     }
 }
 
@@ -838,15 +705,15 @@ impl CommandHandler for ScanCommand {
                 "ERR wrong number of arguments for 'scan' command".to_string(),
             ));
         }
-        let cursor: usize = match extract_string(&args[0]).and_then(|s| s.parse().ok()) {
+        let cursor: usize = match arg_str(&args[0]).and_then(|s| s.parse().ok()) {
             Some(v) => v,
             None => return Ok(RespValue::Error("ERR invalid cursor".to_string())),
         };
-        let mut pattern: Option<String> = None;
+        let mut pattern: Option<Vec<u8>> = None;
         let mut count: usize = 10;
         let mut i = 1;
         while i < args.len() {
-            let flag = match extract_string(&args[i]) {
+            let flag = match arg_str(&args[i]) {
                 Some(f) => f.to_uppercase(),
                 None => {
                     i += 1;
@@ -854,70 +721,44 @@ impl CommandHandler for ScanCommand {
                 }
             };
             match flag.as_str() {
+                "MATCH" | "COUNT" if i + 1 >= args.len() => {
+                    return Ok(RespValue::Error("ERR syntax error".to_string()));
+                }
                 "MATCH" => {
                     i += 1;
-                    pattern = extract_string(&args[i]);
+                    pattern = arg_bytes(&args[i]);
                 }
                 "COUNT" => {
                     i += 1;
-                    count = extract_string(&args[i])
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(10);
+                    count = arg_str(&args[i]).and_then(|s| s.parse().ok()).unwrap_or(10);
                 }
                 _ => {}
             }
             i += 1;
         }
 
-        let strings = self.store.strings.read().await;
-        let lists = self.store.lists.read().await;
-        let sets = self.store.sets.read().await;
-        let hashes = self.store.hashes.read().await;
-        let mut all_keys: Vec<String> = Vec::new();
-        for k in strings.keys() {
-            all_keys.push(k.clone());
-        }
-        for k in lists.keys() {
-            if !all_keys.contains(k) {
-                all_keys.push(k.clone());
-            }
-        }
-        for k in sets.keys() {
-            if !all_keys.contains(k) {
-                all_keys.push(k.clone());
-            }
-        }
-        for k in hashes.keys() {
-            if !all_keys.contains(k) {
-                all_keys.push(k.clone());
-            }
-        }
-        all_keys.sort();
-
-        let filtered: Vec<String> = if let Some(ref pat) = pattern {
-            all_keys
-                .into_iter()
-                .filter(|k| glob_match(pat, k))
-                .collect()
-        } else {
-            all_keys
-        };
+        let ks = KeyspaceRead::lock(&self.store).await;
+        let filtered: Vec<&Vec<u8>> = ks
+            .all_keys()
+            .into_iter()
+            .filter(|k| pattern.as_deref().is_none_or(|pat| glob_match(pat, k)))
+            .collect();
 
         let start = cursor;
-        let end = (start + count).min(filtered.len());
+        let end = start.saturating_add(count).min(filtered.len());
         let next_cursor = if end >= filtered.len() { 0 } else { end };
 
         let keys: Vec<RespValue> = if start < filtered.len() {
             filtered[start..end]
                 .iter()
-                .map(|k| RespValue::BulkString(Some(k.as_bytes().to_vec())))
+                .map(|k| bulk((*k).clone()))
                 .collect()
         } else {
             vec![]
         };
 
         Ok(RespValue::Array(Some(vec![
-            RespValue::BulkString(Some(next_cursor.to_string().into_bytes())),
+            bulk(next_cursor.to_string().into_bytes()),
             RespValue::Array(Some(keys)),
         ])))
     }
@@ -944,78 +785,35 @@ impl CommandHandler for CopyCommand {
                 "ERR wrong number of arguments for 'copy' command".to_string(),
             ));
         }
-        let source = match extract_string(&args[0]) {
+        let source = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let dest = match extract_string(&args[1]) {
+        let dest = match arg_bytes(&args[1]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let mut replace = false;
-        let mut i = 2;
-        while i < args.len() {
-            if let Some(f) = extract_string(&args[i]) {
-                if f.to_uppercase() == "REPLACE" {
-                    replace = true;
-                }
-            }
-            i += 1;
-        }
+        let replace = args[2..]
+            .iter()
+            .filter_map(arg_str)
+            .any(|f| f.eq_ignore_ascii_case("REPLACE"));
 
-        let mut strings = self.store.strings.write().await;
-        let mut lists = self.store.lists.write().await;
-        let mut sets = self.store.sets.write().await;
-        let mut hashes = self.store.hashes.write().await;
+        let mut ks = KeyspaceWrite::lock(&self.store).await;
 
         // Check dest exists
-        let dest_exists = strings.contains_key(&dest)
-            || lists.contains_key(&dest)
-            || sets.contains_key(&dest)
-            || hashes.contains_key(&dest);
-        if dest_exists && !replace {
+        if ks.contains(&dest) && !replace {
             return Ok(RespValue::Integer(0));
         }
 
-        // Copy from source
-        if let Some(v) = strings.get(&source).cloned() {
-            if replace {
-                lists.remove(&dest);
-                sets.remove(&dest);
-                hashes.remove(&dest);
+        // Copy from source, along with its TTL
+        match ks.get_cloned(&source) {
+            Some(value) => {
+                let ttl = ks.expirations.get(&source).copied();
+                ks.overwrite(dest, value, ttl);
+                Ok(RespValue::Integer(1))
             }
-            strings.insert(dest, v);
-            return Ok(RespValue::Integer(1));
+            None => Ok(RespValue::Integer(0)),
         }
-        if let Some(v) = lists.get(&source).cloned() {
-            if replace {
-                strings.remove(&dest);
-                sets.remove(&dest);
-                hashes.remove(&dest);
-            }
-            lists.insert(dest, v);
-            return Ok(RespValue::Integer(1));
-        }
-        if let Some(v) = sets.get(&source).cloned() {
-            if replace {
-                strings.remove(&dest);
-                lists.remove(&dest);
-                hashes.remove(&dest);
-            }
-            sets.insert(dest, v);
-            return Ok(RespValue::Integer(1));
-        }
-        if let Some(v) = hashes.get(&source).cloned() {
-            if replace {
-                strings.remove(&dest);
-                lists.remove(&dest);
-                sets.remove(&dest);
-            }
-            hashes.insert(dest, v);
-            return Ok(RespValue::Integer(1));
-        }
-
-        Ok(RespValue::Integer(0))
     }
 }
 
@@ -1040,20 +838,12 @@ impl CommandHandler for TouchCommand {
                 "ERR wrong number of arguments for 'touch' command".to_string(),
             ));
         }
-        let strings = self.store.strings.read().await;
-        let lists = self.store.lists.read().await;
-        let sets = self.store.sets.read().await;
-        let hashes = self.store.hashes.read().await;
-        let mut count = 0i64;
-        for arg in &args {
-            let key = match extract_string(arg) {
-                Some(k) => k,
-                None => continue,
-            };
-            if key_exists_in_any(&key, &strings, &lists, &sets, &hashes) {
-                count += 1;
-            }
-        }
+        let ks = KeyspaceRead::lock(&self.store).await;
+        let count = args
+            .iter()
+            .filter_map(arg_bytes)
+            .filter(|key| ks.contains(key))
+            .count() as i64;
         Ok(RespValue::Integer(count))
     }
 }
@@ -1083,7 +873,7 @@ impl CommandHandler for ObjectCommand {
                 "ERR wrong number of arguments for 'object' command".to_string(),
             ));
         }
-        let subcmd = match extract_string(&args[0]) {
+        let subcmd = match arg_str(&args[0]) {
             Some(s) => s.to_uppercase(),
             None => return Ok(RespValue::Error("ERR invalid subcommand".to_string())),
         };
@@ -1111,6 +901,14 @@ mod tests {
         RespValue::BulkString(Some(s.as_bytes().to_vec()))
     }
 
+    fn bulk_bytes(b: &[u8]) -> RespValue {
+        RespValue::BulkString(Some(b.to_vec()))
+    }
+
+    fn k(s: &str) -> Vec<u8> {
+        s.as_bytes().to_vec()
+    }
+
     /// Extract the Vec<RespValue> from an Array response.
     fn unwrap_array(resp: RespValue) -> Vec<RespValue> {
         match resp {
@@ -1131,6 +929,14 @@ mod tests {
     fn unwrap_bulk(resp: RespValue) -> String {
         match resp {
             RespValue::BulkString(Some(bytes)) => String::from_utf8(bytes).unwrap(),
+            other => panic!("expected BulkString(Some), got {:?}", other),
+        }
+    }
+
+    /// Extract the raw bytes from a BulkString.
+    fn unwrap_bulk_bytes(resp: RespValue) -> Vec<u8> {
+        match resp {
+            RespValue::BulkString(Some(bytes)) => bytes,
             other => panic!("expected BulkString(Some), got {:?}", other),
         }
     }
@@ -1157,28 +963,30 @@ mod tests {
     #[tokio::test]
     async fn test_keys_pattern() {
         let store = DataStore::new();
-        store
-            .strings
-            .write()
-            .await
-            .insert("foo".to_string(), "v1".to_string());
+        store.strings.write().await.insert(k("foo"), k("v1"));
         store
             .lists
             .write()
             .await
-            .insert("bar".to_string(), vec!["a".to_string()]);
+            .insert(k("bar"), vec![k("a")].into());
         store
             .sets
             .write()
             .await
-            .insert("baz".to_string(), HashSet::from(["x".to_string()]));
+            .insert(k("baz"), HashSet::from([k("x")]));
+        store
+            .sorted_sets
+            .write()
+            .await
+            .insert(k("zs"), SortedSet::default());
+        store.hll.write().await.insert(k("hl"), vec![0u8; 4]);
 
         let cmd = KeysCommand::new(store);
         let resp = cmd.execute(vec![bulk("*")]).await.unwrap();
         let arr = unwrap_array(resp);
         let mut keys: Vec<String> = arr.into_iter().map(unwrap_bulk).collect();
         keys.sort();
-        assert_eq!(keys, vec!["bar", "baz", "foo"]);
+        assert_eq!(keys, vec!["bar", "baz", "foo", "hl", "zs"]);
     }
 
     // ---------------------------------------------------------------
@@ -1189,10 +997,10 @@ mod tests {
         let store = DataStore::new();
         {
             let mut s = store.strings.write().await;
-            s.insert("hello".to_string(), "v".to_string());
-            s.insert("hallo".to_string(), "v".to_string());
-            s.insert("hxllo".to_string(), "v".to_string());
-            s.insert("world".to_string(), "v".to_string());
+            s.insert(k("hello"), k("v"));
+            s.insert(k("hallo"), k("v"));
+            s.insert(k("hxllo"), k("v"));
+            s.insert(k("world"), k("v"));
         }
 
         let cmd = KeysCommand::new(store);
@@ -1203,17 +1011,31 @@ mod tests {
         assert_eq!(keys, vec!["hallo", "hello", "hxllo"]);
     }
 
+    #[tokio::test]
+    async fn test_keys_binary() {
+        let store = DataStore::new();
+        {
+            let mut s = store.strings.write().await;
+            s.insert(b"a\xff\xfe".to_vec(), k("v"));
+            s.insert(b"b\xff".to_vec(), k("v"));
+        }
+        let cmd = KeysCommand::new(store);
+        let arr = unwrap_array(cmd.execute(vec![bulk_bytes(b"a*")]).await.unwrap());
+        assert_eq!(arr.len(), 1);
+        assert_eq!(unwrap_bulk_bytes(arr[0].clone()), b"a\xff\xfe".to_vec());
+
+        let arr = unwrap_array(cmd.execute(vec![bulk_bytes(b"?\xff")]).await.unwrap());
+        assert_eq!(arr.len(), 1);
+        assert_eq!(unwrap_bulk_bytes(arr[0].clone()), b"b\xff".to_vec());
+    }
+
     // ---------------------------------------------------------------
     // 3. TTL returns -1 for key without expiry
     // ---------------------------------------------------------------
     #[tokio::test]
     async fn test_ttl_no_expiry() {
         let store = DataStore::new();
-        store
-            .strings
-            .write()
-            .await
-            .insert("mykey".to_string(), "val".to_string());
+        store.strings.write().await.insert(k("mykey"), k("val"));
 
         let cmd = TTLCommand::new(store);
         let resp = cmd.execute(vec![bulk("mykey")]).await.unwrap();
@@ -1231,17 +1053,35 @@ mod tests {
         assert_eq!(unwrap_int(resp), -2);
     }
 
+    #[tokio::test]
+    async fn test_ttl_expired_removes_any_type() {
+        let store = DataStore::new();
+        store
+            .sorted_sets
+            .write()
+            .await
+            .insert(k("z"), SortedSet::default());
+        store.hll.write().await.insert(k("h"), vec![1]);
+        {
+            let mut exps = store.expirations.write().await;
+            exps.insert(k("z"), Instant::now());
+            exps.insert(k("h"), Instant::now());
+        }
+        let cmd = TTLCommand::new(store.clone());
+        assert_eq!(unwrap_int(cmd.execute(vec![bulk("z")]).await.unwrap()), -2);
+        assert_eq!(unwrap_int(cmd.execute(vec![bulk("h")]).await.unwrap()), -2);
+        assert!(store.sorted_sets.read().await.is_empty());
+        assert!(store.hll.read().await.is_empty());
+        assert!(store.expirations.read().await.is_empty());
+    }
+
     // ---------------------------------------------------------------
     // 5. EXPIRE sets TTL, TTL returns positive value
     // ---------------------------------------------------------------
     #[tokio::test]
     async fn test_expire() {
         let store = DataStore::new();
-        store
-            .strings
-            .write()
-            .await
-            .insert("mykey".to_string(), "val".to_string());
+        store.strings.write().await.insert(k("mykey"), k("val"));
 
         let expire_cmd = ExpireCommand::new(store.clone());
         let resp = expire_cmd
@@ -1257,17 +1097,66 @@ mod tests {
         assert!(ttl > 0 && ttl <= 100, "TTL was {}", ttl);
     }
 
+    #[tokio::test]
+    async fn test_expire_overflow_is_error() {
+        let store = DataStore::new();
+        store.strings.write().await.insert(k("mykey"), k("val"));
+        let max = i64::MAX.to_string();
+        let min = i64::MIN.to_string();
+
+        let cases: Vec<(Box<dyn CommandHandler>, &str, &str)> = vec![
+            (Box::new(ExpireCommand::new(store.clone())), "expire", &max),
+            (Box::new(ExpireCommand::new(store.clone())), "expire", &min),
+            (
+                Box::new(PExpireCommand::new(store.clone())),
+                "pexpire",
+                &max,
+            ),
+            (
+                Box::new(ExpireAtCommand::new(store.clone())),
+                "expireat",
+                &max,
+            ),
+        ];
+        for (cmd, name, arg) in cases {
+            let resp = cmd.execute(vec![bulk("mykey"), bulk(arg)]).await.unwrap();
+            let expected = format!("ERR invalid expire time in '{}' command", name);
+            assert!(is_error_containing(&resp, &expected), "{:?}", resp);
+        }
+        assert!(store.strings.read().await.contains_key(b"mykey".as_slice()));
+        assert!(store.expirations.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_expire_non_positive_deletes_any_type() {
+        let store = DataStore::new();
+        store.hll.write().await.insert(k("h"), vec![1]);
+        store
+            .sorted_sets
+            .write()
+            .await
+            .insert(k("z"), SortedSet::default());
+        let cmd = ExpireCommand::new(store.clone());
+        assert_eq!(
+            unwrap_int(cmd.execute(vec![bulk("h"), bulk("0")]).await.unwrap()),
+            1
+        );
+        let cmd = PExpireAtCommand::new(store.clone());
+        assert_eq!(
+            unwrap_int(cmd.execute(vec![bulk("z"), bulk("1")]).await.unwrap()),
+            1
+        );
+        assert!(store.hll.read().await.is_empty());
+        assert!(store.sorted_sets.read().await.is_empty());
+    }
+
     // ---------------------------------------------------------------
     // 6. PEXPIRE sets TTL in ms, PTTL returns positive value
     // ---------------------------------------------------------------
     #[tokio::test]
     async fn test_pexpire() {
         let store = DataStore::new();
-        store
-            .strings
-            .write()
-            .await
-            .insert("mykey".to_string(), "val".to_string());
+        store.strings.write().await.insert(k("mykey"), k("val"));
 
         let pexpire_cmd = PExpireCommand::new(store.clone());
         let resp = pexpire_cmd
@@ -1283,17 +1172,33 @@ mod tests {
         assert!(pttl > 0 && pttl <= 50000, "PTTL was {}", pttl);
     }
 
+    #[tokio::test]
+    async fn test_expireat_future() {
+        let store = DataStore::new();
+        store.strings.write().await.insert(k("mykey"), k("val"));
+        let at = now_epoch_ms() / 1000 + 100;
+        let cmd = ExpireAtCommand::new(store.clone());
+        let resp = cmd
+            .execute(vec![bulk("mykey"), bulk(&at.to_string())])
+            .await
+            .unwrap();
+        assert_eq!(unwrap_int(resp), 1);
+        let ttl = unwrap_int(
+            TTLCommand::new(store)
+                .execute(vec![bulk("mykey")])
+                .await
+                .unwrap(),
+        );
+        assert!(ttl > 90 && ttl <= 100, "TTL was {}", ttl);
+    }
+
     // ---------------------------------------------------------------
     // 7. RENAME existing key
     // ---------------------------------------------------------------
     #[tokio::test]
     async fn test_rename() {
         let store = DataStore::new();
-        store
-            .strings
-            .write()
-            .await
-            .insert("oldkey".to_string(), "val".to_string());
+        store.strings.write().await.insert(k("oldkey"), k("val"));
 
         let cmd = RenameCommand::new(store.clone());
         let resp = cmd
@@ -1303,8 +1208,75 @@ mod tests {
         assert_eq!(unwrap_simple(resp), "OK");
 
         let strings = store.strings.read().await;
-        assert!(!strings.contains_key("oldkey"));
-        assert_eq!(strings.get("newkey").unwrap(), "val");
+        assert!(!strings.contains_key(b"oldkey".as_slice()));
+        assert_eq!(strings.get(b"newkey".as_slice()).unwrap(), b"val");
+    }
+
+    #[tokio::test]
+    async fn test_rename_moves_ttl_and_any_type() {
+        let store = DataStore::new();
+        store
+            .lists
+            .write()
+            .await
+            .insert(k("src"), vec![k("a")].into());
+        store.strings.write().await.insert(k("dst"), k("old"));
+        let deadline = Instant::now() + Duration::from_secs(100);
+        let dst_deadline = Instant::now() + Duration::from_secs(5);
+        {
+            let mut exps = store.expirations.write().await;
+            exps.insert(k("src"), deadline);
+            exps.insert(k("dst"), dst_deadline);
+        }
+
+        let cmd = RenameCommand::new(store.clone());
+        let resp = cmd.execute(vec![bulk("src"), bulk("dst")]).await.unwrap();
+        assert_eq!(unwrap_simple(resp), "OK");
+        assert!(store.strings.read().await.is_empty());
+        assert_eq!(
+            store.lists.read().await.get(b"dst".as_slice()),
+            Some(&VecDeque::from(vec![k("a")]))
+        );
+        {
+            let exps = store.expirations.read().await;
+            assert_eq!(exps.get(b"dst".as_slice()), Some(&deadline));
+            assert!(!exps.contains_key(b"src".as_slice()));
+        }
+
+        // Renaming a key without TTL clears the destination's TTL
+        store.hll.write().await.insert(k("h"), vec![1]);
+        cmd.execute(vec![bulk("h"), bulk("dst")]).await.unwrap();
+        assert!(store.expirations.read().await.is_empty());
+        assert!(store.lists.read().await.is_empty());
+        assert_eq!(
+            store.hll.read().await.get(b"dst".as_slice()),
+            Some(&vec![1])
+        );
+
+        // Renaming a key onto itself keeps it
+        let resp = cmd.execute(vec![bulk("dst"), bulk("dst")]).await.unwrap();
+        assert_eq!(unwrap_simple(resp), "OK");
+        assert!(store.hll.read().await.contains_key(b"dst".as_slice()));
+    }
+
+    #[tokio::test]
+    async fn test_rename_binary() {
+        let store = DataStore::new();
+        store
+            .strings
+            .write()
+            .await
+            .insert(b"\xff\xfe".to_vec(), b"\x00\x01".to_vec());
+        let cmd = RenameCommand::new(store.clone());
+        cmd.execute(vec![bulk_bytes(b"\xff\xfe"), bulk_bytes(b"\xfe\xff")])
+            .await
+            .unwrap();
+        let strings = store.strings.read().await;
+        assert_eq!(strings.len(), 1);
+        assert_eq!(
+            strings.get(b"\xfe\xff".as_slice()).unwrap(),
+            &b"\x00\x01".to_vec()
+        );
     }
 
     // ---------------------------------------------------------------
@@ -1329,8 +1301,8 @@ mod tests {
         let store = DataStore::new();
         {
             let mut s = store.strings.write().await;
-            s.insert("src".to_string(), "val".to_string());
-            s.insert("existing".to_string(), "other".to_string());
+            s.insert(k("src"), k("val"));
+            s.insert(k("existing"), k("other"));
         }
 
         // Rename to a key that doesn't exist => 1
@@ -1344,6 +1316,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unwrap_int(resp), 0);
+
+        // A destination of another type also blocks the rename
+        store
+            .sets
+            .write()
+            .await
+            .insert(k("s"), HashSet::from([k("x")]));
+        let resp = cmd
+            .execute(vec![bulk("existing"), bulk("s")])
+            .await
+            .unwrap();
+        assert_eq!(unwrap_int(resp), 0);
     }
 
     // ---------------------------------------------------------------
@@ -1352,25 +1336,28 @@ mod tests {
     #[tokio::test]
     async fn test_type_command() {
         let store = DataStore::new();
-        store
-            .strings
-            .write()
-            .await
-            .insert("skey".to_string(), "v".to_string());
+        store.strings.write().await.insert(k("skey"), k("v"));
         store
             .lists
             .write()
             .await
-            .insert("lkey".to_string(), vec!["a".to_string()]);
+            .insert(k("lkey"), vec![k("a")].into());
         store
             .sets
             .write()
             .await
-            .insert("setkey".to_string(), HashSet::from(["x".to_string()]));
-        store.hashes.write().await.insert(
-            "hkey".to_string(),
-            HashMap::from([("f".to_string(), "v".to_string())]),
-        );
+            .insert(k("setkey"), HashSet::from([k("x")]));
+        store
+            .hashes
+            .write()
+            .await
+            .insert(k("hkey"), HashMap::from([(k("f"), k("v"))]));
+        store
+            .sorted_sets
+            .write()
+            .await
+            .insert(k("zkey"), SortedSet::default());
+        store.hll.write().await.insert(k("hllkey"), vec![0u8; 4]);
 
         let cmd = TypeCommand::new(store);
         assert_eq!(
@@ -1390,6 +1377,14 @@ mod tests {
             "hash"
         );
         assert_eq!(
+            unwrap_simple(cmd.execute(vec![bulk("zkey")]).await.unwrap()),
+            "zset"
+        );
+        assert_eq!(
+            unwrap_simple(cmd.execute(vec![bulk("hllkey")]).await.unwrap()),
+            "string"
+        );
+        assert_eq!(
             unwrap_simple(cmd.execute(vec![bulk("nokey")]).await.unwrap()),
             "none"
         );
@@ -1401,11 +1396,7 @@ mod tests {
     #[tokio::test]
     async fn test_persist() {
         let store = DataStore::new();
-        store
-            .strings
-            .write()
-            .await
-            .insert("mykey".to_string(), "val".to_string());
+        store.strings.write().await.insert(k("mykey"), k("val"));
 
         // Set an expiration first
         let expire_cmd = ExpireCommand::new(store.clone());
@@ -1435,33 +1426,50 @@ mod tests {
     #[tokio::test]
     async fn test_unlink() {
         let store = DataStore::new();
-        store
-            .strings
-            .write()
-            .await
-            .insert("s1".to_string(), "v".to_string());
+        store.strings.write().await.insert(k("s1"), k("v"));
         store
             .lists
             .write()
             .await
-            .insert("l1".to_string(), vec!["a".to_string()]);
+            .insert(k("l1"), vec![k("a")].into());
         store
             .sets
             .write()
             .await
-            .insert("set1".to_string(), HashSet::from(["x".to_string()]));
+            .insert(k("set1"), HashSet::from([k("x")]));
+        store
+            .sorted_sets
+            .write()
+            .await
+            .insert(k("z1"), SortedSet::default());
+        store.hll.write().await.insert(k("h1"), vec![1]);
+        store
+            .expirations
+            .write()
+            .await
+            .insert(k("h1"), Instant::now() + Duration::from_secs(100));
 
         let cmd = UnlinkCommand::new(store.clone());
         let resp = cmd
-            .execute(vec![bulk("s1"), bulk("l1"), bulk("set1"), bulk("nokey")])
+            .execute(vec![
+                bulk("s1"),
+                bulk("l1"),
+                bulk("set1"),
+                bulk("z1"),
+                bulk("h1"),
+                bulk("nokey"),
+            ])
             .await
             .unwrap();
-        // 3 keys deleted (nokey doesn't exist so not counted)
-        assert_eq!(unwrap_int(resp), 3);
+        // 5 keys deleted (nokey doesn't exist so not counted)
+        assert_eq!(unwrap_int(resp), 5);
 
         assert!(store.strings.read().await.is_empty());
         assert!(store.lists.read().await.is_empty());
         assert!(store.sets.read().await.is_empty());
+        assert!(store.sorted_sets.read().await.is_empty());
+        assert!(store.hll.read().await.is_empty());
+        assert!(store.expirations.read().await.is_empty());
     }
 
     // ---------------------------------------------------------------
@@ -1477,13 +1485,15 @@ mod tests {
         assert!(matches!(resp, RespValue::BulkString(None)));
 
         // Insert a key, should return something
-        store
-            .strings
-            .write()
-            .await
-            .insert("onlykey".to_string(), "v".to_string());
+        store.strings.write().await.insert(k("onlykey"), k("v"));
         let resp = cmd.execute(vec![]).await.unwrap();
         assert_eq!(unwrap_bulk(resp), "onlykey");
+
+        // Keys of other types are candidates too
+        store.strings.write().await.clear();
+        store.hll.write().await.insert(b"\xffh".to_vec(), vec![1]);
+        let resp = cmd.execute(vec![]).await.unwrap();
+        assert_eq!(unwrap_bulk_bytes(resp), b"\xffh".to_vec());
     }
 
     // ---------------------------------------------------------------
@@ -1494,9 +1504,9 @@ mod tests {
         let store = DataStore::new();
         {
             let mut s = store.strings.write().await;
-            s.insert("a".to_string(), "1".to_string());
-            s.insert("b".to_string(), "2".to_string());
-            s.insert("c".to_string(), "3".to_string());
+            s.insert(k("a"), k("1"));
+            s.insert(k("b"), k("2"));
+            s.insert(k("c"), k("3"));
         }
 
         let cmd = ScanCommand::new(store);
@@ -1516,25 +1526,60 @@ mod tests {
         assert_eq!(keys, vec!["a", "b", "c"]);
     }
 
+    #[tokio::test]
+    async fn test_scan_match_binary_all_types() {
+        let store = DataStore::new();
+        store
+            .strings
+            .write()
+            .await
+            .insert(b"k\xff1".to_vec(), k("v"));
+        store
+            .sorted_sets
+            .write()
+            .await
+            .insert(b"k\xff2".to_vec(), SortedSet::default());
+        store.hll.write().await.insert(b"k\xff3".to_vec(), vec![1]);
+        store
+            .lists
+            .write()
+            .await
+            .insert(k("other"), vec![k("a")].into());
+
+        let cmd = ScanCommand::new(store);
+        let resp = cmd
+            .execute(vec![bulk("0"), bulk("MATCH"), bulk_bytes(b"k\xff*")])
+            .await
+            .unwrap();
+        let outer = unwrap_array(resp);
+        let keys: Vec<Vec<u8>> = unwrap_array(outer[1].clone())
+            .into_iter()
+            .map(unwrap_bulk_bytes)
+            .collect();
+        assert_eq!(
+            keys,
+            vec![b"k\xff1".to_vec(), b"k\xff2".to_vec(), b"k\xff3".to_vec()]
+        );
+
+        let resp = cmd.execute(vec![bulk("0"), bulk("MATCH")]).await.unwrap();
+        assert!(is_error_containing(&resp, "syntax error"));
+    }
+
     // ---------------------------------------------------------------
     // 15. COPY source to dest (basic)
     // ---------------------------------------------------------------
     #[tokio::test]
     async fn test_copy_basic() {
         let store = DataStore::new();
-        store
-            .strings
-            .write()
-            .await
-            .insert("src".to_string(), "hello".to_string());
+        store.strings.write().await.insert(k("src"), k("hello"));
 
         let cmd = CopyCommand::new(store.clone());
         let resp = cmd.execute(vec![bulk("src"), bulk("dst")]).await.unwrap();
         assert_eq!(unwrap_int(resp), 1);
 
         let strings = store.strings.read().await;
-        assert_eq!(strings.get("src").unwrap(), "hello");
-        assert_eq!(strings.get("dst").unwrap(), "hello");
+        assert_eq!(strings.get(b"src".as_slice()).unwrap(), b"hello");
+        assert_eq!(strings.get(b"dst".as_slice()).unwrap(), b"hello");
     }
 
     // ---------------------------------------------------------------
@@ -1545,8 +1590,8 @@ mod tests {
         let store = DataStore::new();
         {
             let mut s = store.strings.write().await;
-            s.insert("src".to_string(), "new_val".to_string());
-            s.insert("dst".to_string(), "old_val".to_string());
+            s.insert(k("src"), k("new_val"));
+            s.insert(k("dst"), k("old_val"));
         }
 
         // Without REPLACE => 0 (dest exists)
@@ -1562,7 +1607,72 @@ mod tests {
         assert_eq!(unwrap_int(resp), 1);
 
         let strings = store.strings.read().await;
-        assert_eq!(strings.get("dst").unwrap(), "new_val");
+        assert_eq!(strings.get(b"dst".as_slice()).unwrap(), b"new_val");
+    }
+
+    #[tokio::test]
+    async fn test_copy_ttl_and_types() {
+        let store = DataStore::new();
+        store.hll.write().await.insert(k("h"), b"\xff\x00".to_vec());
+        store
+            .sorted_sets
+            .write()
+            .await
+            .insert(k("z"), SortedSet::default());
+        store.strings.write().await.insert(k("dst"), k("old"));
+        let deadline = Instant::now() + Duration::from_secs(100);
+        {
+            let mut exps = store.expirations.write().await;
+            exps.insert(k("h"), deadline);
+            exps.insert(k("dst"), Instant::now() + Duration::from_secs(5));
+        }
+
+        let cmd = CopyCommand::new(store.clone());
+        let resp = cmd
+            .execute(vec![bulk("h"), bulk("dst"), bulk("replace")])
+            .await
+            .unwrap();
+        assert_eq!(unwrap_int(resp), 1);
+        assert!(store.strings.read().await.is_empty());
+        assert_eq!(
+            store.hll.read().await.get(b"dst".as_slice()),
+            Some(&b"\xff\x00".to_vec())
+        );
+        {
+            let exps = store.expirations.read().await;
+            assert_eq!(exps.get(b"dst".as_slice()), Some(&deadline));
+            assert_eq!(exps.get(b"h".as_slice()), Some(&deadline));
+        }
+
+        // Source without TTL: destination ends up without TTL
+        let resp = cmd
+            .execute(vec![bulk("z"), bulk("dst"), bulk("REPLACE")])
+            .await
+            .unwrap();
+        assert_eq!(unwrap_int(resp), 1);
+        assert!(!store.hll.read().await.contains_key(b"dst".as_slice()));
+        assert!(store
+            .sorted_sets
+            .read()
+            .await
+            .contains_key(b"dst".as_slice()));
+        assert!(!store
+            .expirations
+            .read()
+            .await
+            .contains_key(b"dst".as_slice()));
+
+        // Missing source leaves destination alone
+        let resp = cmd
+            .execute(vec![bulk("missing"), bulk("dst"), bulk("REPLACE")])
+            .await
+            .unwrap();
+        assert_eq!(unwrap_int(resp), 0);
+        assert!(store
+            .sorted_sets
+            .read()
+            .await
+            .contains_key(b"dst".as_slice()));
     }
 
     // ---------------------------------------------------------------
@@ -1571,23 +1681,20 @@ mod tests {
     #[tokio::test]
     async fn test_touch() {
         let store = DataStore::new();
-        store
-            .strings
-            .write()
-            .await
-            .insert("a".to_string(), "v".to_string());
+        store.strings.write().await.insert(k("a"), k("v"));
         store
             .lists
             .write()
             .await
-            .insert("b".to_string(), vec!["x".to_string()]);
+            .insert(k("b"), vec![k("x")].into());
+        store.hll.write().await.insert(k("c"), vec![1]);
 
         let cmd = TouchCommand::new(store);
         let resp = cmd
-            .execute(vec![bulk("a"), bulk("b"), bulk("missing")])
+            .execute(vec![bulk("a"), bulk("b"), bulk("c"), bulk("missing")])
             .await
             .unwrap();
-        assert_eq!(unwrap_int(resp), 2);
+        assert_eq!(unwrap_int(resp), 3);
     }
 
     // ---------------------------------------------------------------
@@ -1609,34 +1716,34 @@ mod tests {
     #[test]
     fn test_glob_match_fn() {
         // Star matches everything
-        assert!(glob_match("*", "anything"));
-        assert!(glob_match("*", ""));
+        assert!(glob_match(b"*", b"anything"));
+        assert!(glob_match(b"*", b""));
 
         // Question mark matches single char
-        assert!(glob_match("h?llo", "hello"));
-        assert!(glob_match("h?llo", "hallo"));
-        assert!(!glob_match("h?llo", "hllo")); // ? requires exactly 1 char
+        assert!(glob_match(b"h?llo", b"hello"));
+        assert!(glob_match(b"h?llo", b"hallo"));
+        assert!(!glob_match(b"h?llo", b"hllo")); // ? requires exactly 1 char
 
         // Character class
-        assert!(glob_match("h[ae]llo", "hello"));
-        assert!(glob_match("h[ae]llo", "hallo"));
-        assert!(!glob_match("h[ae]llo", "hillo"));
+        assert!(glob_match(b"h[ae]llo", b"hello"));
+        assert!(glob_match(b"h[ae]llo", b"hallo"));
+        assert!(!glob_match(b"h[ae]llo", b"hillo"));
 
         // Negated character class
-        assert!(!glob_match("h[^ae]llo", "hello"));
-        assert!(glob_match("h[^ae]llo", "hillo"));
+        assert!(!glob_match(b"h[^ae]llo", b"hello"));
+        assert!(glob_match(b"h[^ae]llo", b"hillo"));
 
         // Exact match
-        assert!(glob_match("hello", "hello"));
-        assert!(!glob_match("hello", "world"));
+        assert!(glob_match(b"hello", b"hello"));
+        assert!(!glob_match(b"hello", b"world"));
 
         // Star in the middle
-        assert!(glob_match("he*lo", "hello"));
-        assert!(glob_match("he*lo", "helo"));
-        assert!(glob_match("he*lo", "he123lo"));
+        assert!(glob_match(b"he*lo", b"hello"));
+        assert!(glob_match(b"he*lo", b"helo"));
+        assert!(glob_match(b"he*lo", b"he123lo"));
 
         // Backslash escape
-        assert!(glob_match("h\\*llo", "h*llo"));
-        assert!(!glob_match("h\\*llo", "hello"));
+        assert!(glob_match(b"h\\*llo", b"h*llo"));
+        assert!(!glob_match(b"h\\*llo", b"hello"));
     }
 }

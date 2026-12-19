@@ -1,14 +1,43 @@
-use crate::commands::CommandHandler;
+use crate::commands::{arg_bytes, arg_str, bulk, parse_f64, parse_i64, CommandHandler, WRONGTYPE};
 use crate::resp::RespValue;
-use crate::storage::DataStore;
+use crate::storage::{DataStore, KeyType};
 use crate::Result;
 use async_trait::async_trait;
 use std::time::{Duration, Instant};
 
-fn extract_string(val: &RespValue) -> Option<String> {
-    match val {
-        RespValue::BulkString(Some(bytes)) => Some(String::from_utf8_lossy(bytes).to_string()),
-        _ => None,
+const MAX_STRING_LEN: u64 = 512 * 1024 * 1024;
+
+fn deadline_after(duration: Duration) -> Option<Instant> {
+    Instant::now().checked_add(duration)
+}
+
+fn invalid_expire(cmd: &str) -> RespValue {
+    RespValue::Error(format!("ERR invalid expire time in '{}' command", cmd))
+}
+
+fn string_too_long() -> RespValue {
+    RespValue::Error("ERR string exceeds maximum allowed size (proto-max-bulk-len)".to_string())
+}
+
+fn not_integer() -> RespValue {
+    RespValue::Error("ERR value is not an integer or out of range".to_string())
+}
+
+async fn incr_by(store: &DataStore, key: Vec<u8>, delta: i64) -> RespValue {
+    let mut strings = store.strings.write().await;
+    let current = match strings.get(&key) {
+        Some(v) => match parse_i64(v) {
+            Some(n) => n,
+            None => return not_integer(),
+        },
+        None => 0,
+    };
+    match current.checked_add(delta) {
+        Some(n) => {
+            strings.insert(key, n.to_string().into_bytes());
+            RespValue::Integer(n)
+        }
+        None => RespValue::Error("ERR increment or decrement would overflow".to_string()),
     }
 }
 
@@ -34,17 +63,16 @@ impl CommandHandler for SetCommand {
             ));
         }
 
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let value = match extract_string(&args[1]) {
+        let value = match arg_bytes(&args[1]) {
             Some(v) => v,
             None => return Ok(RespValue::Error("ERR invalid value".to_string())),
         };
 
-        let mut ex: Option<u64> = None;
-        let mut px: Option<u64> = None;
+        let mut expire_at: Option<Instant> = None;
         let mut nx = false;
         let mut xx = false;
         let mut get = false;
@@ -52,7 +80,7 @@ impl CommandHandler for SetCommand {
 
         let mut i = 2;
         while i < args.len() {
-            let flag = match extract_string(&args[i]) {
+            let flag = match arg_str(&args[i]) {
                 Some(f) => f.to_uppercase(),
                 None => return Ok(RespValue::Error("ERR syntax error".to_string())),
             };
@@ -62,13 +90,13 @@ impl CommandHandler for SetCommand {
                     if i >= args.len() {
                         return Ok(RespValue::Error("ERR syntax error".to_string()));
                     }
-                    match extract_string(&args[i]).and_then(|s| s.parse::<u64>().ok()) {
-                        Some(v) if v > 0 => ex = Some(v),
-                        _ => {
-                            return Ok(RespValue::Error(
-                                "ERR invalid expire time in 'set' command".to_string(),
-                            ))
-                        }
+                    match arg_str(&args[i])
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .filter(|&v| v > 0)
+                        .and_then(|v| deadline_after(Duration::from_secs(v)))
+                    {
+                        Some(at) => expire_at = Some(at),
+                        None => return Ok(invalid_expire("set")),
                     }
                 }
                 "PX" => {
@@ -76,13 +104,13 @@ impl CommandHandler for SetCommand {
                     if i >= args.len() {
                         return Ok(RespValue::Error("ERR syntax error".to_string()));
                     }
-                    match extract_string(&args[i]).and_then(|s| s.parse::<u64>().ok()) {
-                        Some(v) if v > 0 => px = Some(v),
-                        _ => {
-                            return Ok(RespValue::Error(
-                                "ERR invalid expire time in 'set' command".to_string(),
-                            ))
-                        }
+                    match arg_str(&args[i])
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .filter(|&v| v > 0)
+                        .and_then(|v| deadline_after(Duration::from_millis(v)))
+                    {
+                        Some(at) => expire_at = Some(at),
+                        None => return Ok(invalid_expire("set")),
                     }
                 }
                 "NX" => nx = true,
@@ -100,20 +128,35 @@ impl CommandHandler for SetCommand {
             ));
         }
 
+        let other_type = self
+            .store
+            .key_type(&key)
+            .await
+            .filter(|t| *t != KeyType::String);
+        if other_type.is_some() {
+            if get {
+                return Ok(RespValue::Error(WRONGTYPE.to_string()));
+            }
+            if nx {
+                return Ok(RespValue::BulkString(None));
+            }
+            self.store.remove_except(&key, KeyType::String).await;
+        }
+
         let mut store = self.store.strings.write().await;
         let old_value = store.get(&key).cloned();
 
         if nx && old_value.is_some() {
             return Ok(if get {
                 match old_value {
-                    Some(v) => RespValue::BulkString(Some(v.into_bytes())),
+                    Some(v) => bulk(v),
                     None => RespValue::BulkString(None),
                 }
             } else {
                 RespValue::BulkString(None)
             });
         }
-        if xx && old_value.is_none() {
+        if xx && old_value.is_none() && other_type.is_none() {
             return Ok(RespValue::BulkString(None));
         }
 
@@ -121,17 +164,15 @@ impl CommandHandler for SetCommand {
         drop(store);
 
         let mut expirations = self.store.expirations.write().await;
-        if let Some(secs) = ex {
-            expirations.insert(key.clone(), Instant::now() + Duration::from_secs(secs));
-        } else if let Some(ms) = px {
-            expirations.insert(key.clone(), Instant::now() + Duration::from_millis(ms));
+        if let Some(at) = expire_at {
+            expirations.insert(key, at);
         } else if !keepttl {
             expirations.remove(&key);
         }
 
         if get {
             Ok(match old_value {
-                Some(v) => RespValue::BulkString(Some(v.into_bytes())),
+                Some(v) => bulk(v),
                 None => RespValue::BulkString(None),
             })
         } else {
@@ -161,13 +202,13 @@ impl CommandHandler for GetCommand {
                 "ERR wrong number of arguments for 'get' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
         let store = self.store.strings.read().await;
         match store.get(&key) {
-            Some(value) => Ok(RespValue::BulkString(Some(value.as_bytes().to_vec()))),
+            Some(value) => Ok(bulk(value.clone())),
             None => Ok(RespValue::BulkString(None)),
         }
     }
@@ -201,11 +242,10 @@ impl CommandHandler for DelCommand {
         let mut hashes = self.store.hashes.write().await;
         let mut sorted_sets = self.store.sorted_sets.write().await;
         let mut hll = self.store.hll.write().await;
-        let mut bitmaps = self.store.bitmaps.write().await;
         let mut exps = self.store.expirations.write().await;
 
         for arg in &args {
-            let key = match extract_string(arg) {
+            let key = match arg_bytes(arg) {
                 Some(k) => k,
                 None => continue,
             };
@@ -226,9 +266,6 @@ impl CommandHandler for DelCommand {
                 found = true;
             }
             if hll.remove(&key).is_some() {
-                found = true;
-            }
-            if bitmaps.remove(&key).is_some() {
                 found = true;
             }
             if found {
@@ -267,11 +304,10 @@ impl CommandHandler for ExistsCommand {
         let hashes = self.store.hashes.read().await;
         let sorted_sets = self.store.sorted_sets.read().await;
         let hll = self.store.hll.read().await;
-        let bitmaps = self.store.bitmaps.read().await;
         let mut count = 0i64;
 
         for arg in &args {
-            let key = match extract_string(arg) {
+            let key = match arg_bytes(arg) {
                 Some(k) => k,
                 None => continue,
             };
@@ -281,7 +317,6 @@ impl CommandHandler for ExistsCommand {
                 || hashes.contains_key(&key)
                 || sorted_sets.contains_key(&key)
                 || hll.contains_key(&key)
-                || bitmaps.contains_key(&key)
             {
                 count += 1;
             }
@@ -311,18 +346,21 @@ impl CommandHandler for AppendCommand {
                 "ERR wrong number of arguments for 'append' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let value = match extract_string(&args[1]) {
+        let value = match arg_bytes(&args[1]) {
             Some(v) => v,
             None => return Ok(RespValue::Error("ERR invalid value".to_string())),
         };
         let mut store = self.store.strings.write().await;
         let new_len = match store.get_mut(&key) {
             Some(existing) => {
-                existing.push_str(&value);
+                if (existing.len() + value.len()) as u64 > MAX_STRING_LEN {
+                    return Ok(string_too_long());
+                }
+                existing.extend_from_slice(&value);
                 existing.len()
             }
             None => {
@@ -356,7 +394,7 @@ impl CommandHandler for StrlenCommand {
                 "ERR wrong number of arguments for 'strlen' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
@@ -389,22 +427,11 @@ impl CommandHandler for IncrCommand {
                 "ERR wrong number of arguments for 'incr' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let mut store = self.store.strings.write().await;
-        let current = store.get(&key).map(|v| v.as_str()).unwrap_or("0");
-        match current.parse::<i64>() {
-            Ok(n) => {
-                let new_val = n + 1;
-                store.insert(key, new_val.to_string());
-                Ok(RespValue::Integer(new_val))
-            }
-            Err(_) => Ok(RespValue::Error(
-                "ERR value is not an integer or out of range".to_string(),
-            )),
-        }
+        Ok(incr_by(&self.store, key, 1).await)
     }
 }
 
@@ -429,22 +456,11 @@ impl CommandHandler for DecrCommand {
                 "ERR wrong number of arguments for 'decr' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let mut store = self.store.strings.write().await;
-        let current = store.get(&key).map(|v| v.as_str()).unwrap_or("0");
-        match current.parse::<i64>() {
-            Ok(n) => {
-                let new_val = n - 1;
-                store.insert(key, new_val.to_string());
-                Ok(RespValue::Integer(new_val))
-            }
-            Err(_) => Ok(RespValue::Error(
-                "ERR value is not an integer or out of range".to_string(),
-            )),
-        }
+        Ok(incr_by(&self.store, key, -1).await)
     }
 }
 
@@ -469,30 +485,15 @@ impl CommandHandler for IncrByCommand {
                 "ERR wrong number of arguments for 'incrby' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let increment: i64 = match extract_string(&args[1]).and_then(|s| s.parse().ok()) {
+        let increment = match arg_bytes(&args[1]).and_then(|b| parse_i64(&b)) {
             Some(v) => v,
-            None => {
-                return Ok(RespValue::Error(
-                    "ERR value is not an integer or out of range".to_string(),
-                ))
-            }
+            None => return Ok(not_integer()),
         };
-        let mut store = self.store.strings.write().await;
-        let current = store.get(&key).map(|v| v.as_str()).unwrap_or("0");
-        match current.parse::<i64>() {
-            Ok(n) => {
-                let new_val = n + increment;
-                store.insert(key, new_val.to_string());
-                Ok(RespValue::Integer(new_val))
-            }
-            Err(_) => Ok(RespValue::Error(
-                "ERR value is not an integer or out of range".to_string(),
-            )),
-        }
+        Ok(incr_by(&self.store, key, increment).await)
     }
 }
 
@@ -517,29 +518,17 @@ impl CommandHandler for DecrByCommand {
                 "ERR wrong number of arguments for 'decrby' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let decrement: i64 = match extract_string(&args[1]).and_then(|s| s.parse().ok()) {
+        let decrement = match arg_bytes(&args[1]).and_then(|b| parse_i64(&b)) {
             Some(v) => v,
-            None => {
-                return Ok(RespValue::Error(
-                    "ERR value is not an integer or out of range".to_string(),
-                ))
-            }
+            None => return Ok(not_integer()),
         };
-        let mut store = self.store.strings.write().await;
-        let current = store.get(&key).map(|v| v.as_str()).unwrap_or("0");
-        match current.parse::<i64>() {
-            Ok(n) => {
-                let new_val = n - decrement;
-                store.insert(key, new_val.to_string());
-                Ok(RespValue::Integer(new_val))
-            }
-            Err(_) => Ok(RespValue::Error(
-                "ERR value is not an integer or out of range".to_string(),
-            )),
+        match decrement.checked_neg() {
+            Some(delta) => Ok(incr_by(&self.store, key, delta).await),
+            None => Ok(RespValue::Error("ERR decrement would overflow".to_string())),
         }
     }
 }
@@ -565,11 +554,11 @@ impl CommandHandler for IncrByFloatCommand {
                 "ERR wrong number of arguments for 'incrbyfloat' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let increment: f64 = match extract_string(&args[1]).and_then(|s| s.parse().ok()) {
+        let increment = match arg_bytes(&args[1]).and_then(|b| parse_f64(&b)) {
             Some(v) => v,
             None => {
                 return Ok(RespValue::Error(
@@ -578,18 +567,26 @@ impl CommandHandler for IncrByFloatCommand {
             }
         };
         let mut store = self.store.strings.write().await;
-        let current = store.get(&key).map(|v| v.as_str()).unwrap_or("0");
-        match current.parse::<f64>() {
-            Ok(n) => {
-                let new_val = n + increment;
-                let s = format_float(new_val);
-                store.insert(key, s.clone());
-                Ok(RespValue::BulkString(Some(s.into_bytes())))
-            }
-            Err(_) => Ok(RespValue::Error(
-                "ERR value is not a valid float".to_string(),
-            )),
+        let current = match store.get(&key) {
+            Some(v) => match parse_f64(v) {
+                Some(n) => n,
+                None => {
+                    return Ok(RespValue::Error(
+                        "ERR value is not a valid float".to_string(),
+                    ))
+                }
+            },
+            None => 0.0,
+        };
+        let new_val = current + increment;
+        if !new_val.is_finite() {
+            return Ok(RespValue::Error(
+                "ERR increment would produce NaN or Infinity".to_string(),
+            ));
         }
+        let s = format_float(new_val).into_bytes();
+        store.insert(key, s.clone());
+        Ok(bulk(s))
     }
 }
 
@@ -597,8 +594,7 @@ fn format_float(v: f64) -> String {
     if v.fract() == 0.0 && v.abs() < 1e17 {
         format!("{:.0}", v)
     } else {
-        let s = format!("{}", v);
-        s
+        format!("{}", v)
     }
 }
 
@@ -627,12 +623,12 @@ impl CommandHandler for MGetCommand {
         let results: Vec<RespValue> = args
             .iter()
             .map(|arg| {
-                let key = match extract_string(arg) {
+                let key = match arg_bytes(arg) {
                     Some(k) => k,
                     None => return RespValue::BulkString(None),
                 };
                 match store.get(&key) {
-                    Some(v) => RespValue::BulkString(Some(v.as_bytes().to_vec())),
+                    Some(v) => bulk(v.clone()),
                     None => RespValue::BulkString(None),
                 }
             })
@@ -662,16 +658,29 @@ impl CommandHandler for MSetCommand {
                 "ERR wrong number of arguments for 'mset' command".to_string(),
             ));
         }
-        let mut store = self.store.strings.write().await;
+        let mut pairs = Vec::with_capacity(args.len() / 2);
         for chunk in args.chunks(2) {
-            let key = match extract_string(&chunk[0]) {
+            let key = match arg_bytes(&chunk[0]) {
                 Some(k) => k,
                 None => return Ok(RespValue::Error("ERR invalid key".to_string())),
             };
-            let value = match extract_string(&chunk[1]) {
+            let value = match arg_bytes(&chunk[1]) {
                 Some(v) => v,
                 None => return Ok(RespValue::Error("ERR invalid value".to_string())),
             };
+            pairs.push((key, value));
+        }
+        for (key, _) in &pairs {
+            self.store.remove_except(key, KeyType::String).await;
+        }
+        {
+            let mut exps = self.store.expirations.write().await;
+            for (key, _) in &pairs {
+                exps.remove(key);
+            }
+        }
+        let mut store = self.store.strings.write().await;
+        for (key, value) in pairs {
             store.insert(key, value);
         }
         Ok(RespValue::SimpleString("OK".to_string()))
@@ -699,23 +708,20 @@ impl CommandHandler for MSetNxCommand {
                 "ERR wrong number of arguments for 'msetnx' command".to_string(),
             ));
         }
-        let mut store = self.store.strings.write().await;
-        // Check all keys first
+        let mut pairs = Vec::with_capacity(args.len() / 2);
         for chunk in args.chunks(2) {
-            let key = match extract_string(&chunk[0]) {
-                Some(k) => k,
-                None => return Ok(RespValue::Error("ERR invalid key".to_string())),
+            let (Some(key), Some(value)) = (arg_bytes(&chunk[0]), arg_bytes(&chunk[1])) else {
+                return Ok(RespValue::Error("ERR invalid key or value".to_string()));
             };
-            if store.contains_key(&key) {
+            pairs.push((key, value));
+        }
+        for (key, _) in &pairs {
+            if self.store.key_type(key).await.is_some() {
                 return Ok(RespValue::Integer(0));
             }
         }
-        for chunk in args.chunks(2) {
-            let key = extract_string(&chunk[0]).unwrap();
-            let value = match extract_string(&chunk[1]) {
-                Some(v) => v,
-                None => return Ok(RespValue::Error("ERR invalid value".to_string())),
-            };
+        let mut store = self.store.strings.write().await;
+        for (key, value) in pairs {
             store.insert(key, value);
         }
         Ok(RespValue::Integer(1))
@@ -743,21 +749,19 @@ impl CommandHandler for SetNxCommand {
                 "ERR wrong number of arguments for 'setnx' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let value = match extract_string(&args[1]) {
+        let value = match arg_bytes(&args[1]) {
             Some(v) => v,
             None => return Ok(RespValue::Error("ERR invalid value".to_string())),
         };
-        let mut store = self.store.strings.write().await;
-        if let std::collections::hash_map::Entry::Vacant(e) = store.entry(key) {
-            e.insert(value);
-            Ok(RespValue::Integer(1))
-        } else {
-            Ok(RespValue::Integer(0))
+        if self.store.key_type(&key).await.is_some() {
+            return Ok(RespValue::Integer(0));
         }
+        self.store.strings.write().await.insert(key, value);
+        Ok(RespValue::Integer(1))
     }
 }
 
@@ -782,27 +786,25 @@ impl CommandHandler for SetExCommand {
                 "ERR wrong number of arguments for 'setex' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let seconds: u64 = match extract_string(&args[1]).and_then(|s| s.parse().ok()) {
-            Some(v) if v > 0 => v,
-            _ => {
-                return Ok(RespValue::Error(
-                    "ERR invalid expire time in 'setex' command".to_string(),
-                ))
-            }
+        let expire_at = match arg_str(&args[1])
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .and_then(|v| deadline_after(Duration::from_secs(v)))
+        {
+            Some(at) => at,
+            None => return Ok(invalid_expire("setex")),
         };
-        let value = match extract_string(&args[2]) {
+        let value = match arg_bytes(&args[2]) {
             Some(v) => v,
             None => return Ok(RespValue::Error("ERR invalid value".to_string())),
         };
-        let mut store = self.store.strings.write().await;
-        store.insert(key.clone(), value);
-        drop(store);
-        let mut exps = self.store.expirations.write().await;
-        exps.insert(key, Instant::now() + Duration::from_secs(seconds));
+        self.store.remove_except(&key, KeyType::String).await;
+        self.store.strings.write().await.insert(key.clone(), value);
+        self.store.expirations.write().await.insert(key, expire_at);
         Ok(RespValue::SimpleString("OK".to_string()))
     }
 }
@@ -828,27 +830,25 @@ impl CommandHandler for PSetExCommand {
                 "ERR wrong number of arguments for 'psetex' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let ms: u64 = match extract_string(&args[1]).and_then(|s| s.parse().ok()) {
-            Some(v) if v > 0 => v,
-            _ => {
-                return Ok(RespValue::Error(
-                    "ERR invalid expire time in 'psetex' command".to_string(),
-                ))
-            }
+        let expire_at = match arg_str(&args[1])
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .and_then(|v| deadline_after(Duration::from_millis(v)))
+        {
+            Some(at) => at,
+            None => return Ok(invalid_expire("psetex")),
         };
-        let value = match extract_string(&args[2]) {
+        let value = match arg_bytes(&args[2]) {
             Some(v) => v,
             None => return Ok(RespValue::Error("ERR invalid value".to_string())),
         };
-        let mut store = self.store.strings.write().await;
-        store.insert(key.clone(), value);
-        drop(store);
-        let mut exps = self.store.expirations.write().await;
-        exps.insert(key, Instant::now() + Duration::from_millis(ms));
+        self.store.remove_except(&key, KeyType::String).await;
+        self.store.strings.write().await.insert(key.clone(), value);
+        self.store.expirations.write().await.insert(key, expire_at);
         Ok(RespValue::SimpleString("OK".to_string()))
     }
 }
@@ -874,28 +874,20 @@ impl CommandHandler for GetRangeCommand {
                 "ERR wrong number of arguments for 'getrange' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let start: i64 = match extract_string(&args[1]).and_then(|s| s.parse().ok()) {
+        let start = match arg_bytes(&args[1]).and_then(|b| parse_i64(&b)) {
             Some(v) => v,
-            None => {
-                return Ok(RespValue::Error(
-                    "ERR value is not an integer or out of range".to_string(),
-                ))
-            }
+            None => return Ok(not_integer()),
         };
-        let end: i64 = match extract_string(&args[2]).and_then(|s| s.parse().ok()) {
+        let end = match arg_bytes(&args[2]).and_then(|b| parse_i64(&b)) {
             Some(v) => v,
-            None => {
-                return Ok(RespValue::Error(
-                    "ERR value is not an integer or out of range".to_string(),
-                ))
-            }
+            None => return Ok(not_integer()),
         };
         let store = self.store.strings.read().await;
-        let value = store.get(&key).map(|v| v.as_bytes()).unwrap_or(&[][..]);
+        let value = store.get(&key).map(Vec::as_slice).unwrap_or_default();
         let len = value.len() as i64;
         if len == 0 {
             return Ok(RespValue::BulkString(Some(vec![])));
@@ -940,33 +932,37 @@ impl CommandHandler for SetRangeCommand {
                 "ERR wrong number of arguments for 'setrange' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let offset: usize = match extract_string(&args[1]).and_then(|s| s.parse().ok()) {
-            Some(v) => v,
-            None => {
-                return Ok(RespValue::Error(
-                    "ERR value is not an integer or out of range".to_string(),
-                ))
+        let offset = match arg_bytes(&args[1]).and_then(|b| parse_i64(&b)) {
+            Some(v) if v < 0 => {
+                return Ok(RespValue::Error("ERR offset is out of range".to_string()))
             }
+            Some(v) => v as u64,
+            None => return Ok(not_integer()),
         };
-        let value = match &args[2] {
-            RespValue::BulkString(Some(bytes)) => bytes.clone(),
-            _ => return Ok(RespValue::Error("ERR invalid value".to_string())),
+        let value = match arg_bytes(&args[2]) {
+            Some(v) => v,
+            None => return Ok(RespValue::Error("ERR invalid value".to_string())),
         };
         let mut store = self.store.strings.write().await;
-        let current = store.entry(key).or_insert_with(String::new);
-        let mut bytes = current.as_bytes().to_vec();
+        if value.is_empty() {
+            let len = store.get(&key).map_or(0, Vec::len);
+            return Ok(RespValue::Integer(len as i64));
+        }
+        if offset + value.len() as u64 > MAX_STRING_LEN {
+            return Ok(string_too_long());
+        }
+        let offset = offset as usize;
+        let bytes = store.entry(key).or_default();
         let needed = offset + value.len();
         if bytes.len() < needed {
             bytes.resize(needed, 0);
         }
-        bytes[offset..offset + value.len()].copy_from_slice(&value);
-        let new_len = bytes.len();
-        *current = String::from_utf8_lossy(&bytes).to_string();
-        Ok(RespValue::Integer(new_len as i64))
+        bytes[offset..needed].copy_from_slice(&value);
+        Ok(RespValue::Integer(bytes.len() as i64))
     }
 }
 
@@ -991,13 +987,13 @@ impl CommandHandler for GetDelCommand {
                 "ERR wrong number of arguments for 'getdel' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
         let mut store = self.store.strings.write().await;
         match store.remove(&key) {
-            Some(v) => Ok(RespValue::BulkString(Some(v.into_bytes()))),
+            Some(v) => Ok(bulk(v)),
             None => Ok(RespValue::BulkString(None)),
         }
     }
@@ -1024,7 +1020,7 @@ impl CommandHandler for GetExCommand {
                 "ERR wrong number of arguments for 'getex' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
@@ -1037,7 +1033,7 @@ impl CommandHandler for GetExCommand {
 
         // Parse optional expiry flags
         if args.len() > 1 {
-            let flag = match extract_string(&args[1]) {
+            let flag = match arg_str(&args[1]) {
                 Some(f) => f.to_uppercase(),
                 None => return Ok(RespValue::Error("ERR syntax error".to_string())),
             };
@@ -1047,35 +1043,33 @@ impl CommandHandler for GetExCommand {
                     if args.len() != 3 {
                         return Ok(RespValue::Error("ERR syntax error".to_string()));
                     }
-                    let secs: u64 = match extract_string(&args[2]).and_then(|s| s.parse().ok()) {
-                        Some(v) if v > 0 => v,
-                        _ => {
-                            return Ok(RespValue::Error(
-                                "ERR invalid expire time in 'getex' command".to_string(),
-                            ))
-                        }
+                    match arg_str(&args[2])
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .filter(|&v| v > 0)
+                        .and_then(|v| deadline_after(Duration::from_secs(v)))
+                    {
+                        Some(at) => exps.insert(key, at),
+                        None => return Ok(invalid_expire("getex")),
                     };
-                    exps.insert(key, Instant::now() + Duration::from_secs(secs));
                 }
                 "PX" => {
                     if args.len() != 3 {
                         return Ok(RespValue::Error("ERR syntax error".to_string()));
                     }
-                    let ms: u64 = match extract_string(&args[2]).and_then(|s| s.parse().ok()) {
-                        Some(v) if v > 0 => v,
-                        _ => {
-                            return Ok(RespValue::Error(
-                                "ERR invalid expire time in 'getex' command".to_string(),
-                            ))
-                        }
+                    match arg_str(&args[2])
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .filter(|&v| v > 0)
+                        .and_then(|v| deadline_after(Duration::from_millis(v)))
+                    {
+                        Some(at) => exps.insert(key, at),
+                        None => return Ok(invalid_expire("getex")),
                     };
-                    exps.insert(key, Instant::now() + Duration::from_millis(ms));
                 }
                 "EXAT" => {
                     if args.len() != 3 {
                         return Ok(RespValue::Error("ERR syntax error".to_string()));
                     }
-                    let ts: u64 = match extract_string(&args[2]).and_then(|s| s.parse().ok()) {
+                    let ts: u64 = match arg_str(&args[2]).and_then(|s| s.parse().ok()) {
                         Some(v) => v,
                         None => {
                             return Ok(RespValue::Error(
@@ -1088,18 +1082,21 @@ impl CommandHandler for GetExCommand {
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_secs();
-                    if ts > now_epoch {
-                        let delta = Duration::from_secs(ts - now_epoch);
-                        exps.insert(key, Instant::now() + delta);
+                    let at = if ts > now_epoch {
+                        match deadline_after(Duration::from_secs(ts - now_epoch)) {
+                            Some(at) => at,
+                            None => return Ok(invalid_expire("getex")),
+                        }
                     } else {
-                        exps.insert(key, Instant::now());
-                    }
+                        Instant::now()
+                    };
+                    exps.insert(key, at);
                 }
                 "PXAT" => {
                     if args.len() != 3 {
                         return Ok(RespValue::Error("ERR syntax error".to_string()));
                     }
-                    let ts_ms: u64 = match extract_string(&args[2]).and_then(|s| s.parse().ok()) {
+                    let ts_ms: u64 = match arg_str(&args[2]).and_then(|s| s.parse().ok()) {
                         Some(v) => v,
                         None => {
                             return Ok(RespValue::Error(
@@ -1112,12 +1109,15 @@ impl CommandHandler for GetExCommand {
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_millis() as u64;
-                    if ts_ms > now_ms {
-                        let delta = Duration::from_millis(ts_ms - now_ms);
-                        exps.insert(key, Instant::now() + delta);
+                    let at = if ts_ms > now_ms {
+                        match deadline_after(Duration::from_millis(ts_ms - now_ms)) {
+                            Some(at) => at,
+                            None => return Ok(invalid_expire("getex")),
+                        }
                     } else {
-                        exps.insert(key, Instant::now());
-                    }
+                        Instant::now()
+                    };
+                    exps.insert(key, at);
                 }
                 "PERSIST" => {
                     exps.remove(&key);
@@ -1126,7 +1126,7 @@ impl CommandHandler for GetExCommand {
             }
         }
 
-        Ok(RespValue::BulkString(Some(value.into_bytes())))
+        Ok(bulk(value))
     }
 }
 
@@ -1220,7 +1220,7 @@ mod tests {
 
         // Verify expiration was set
         let exps = store.expirations.read().await;
-        assert!(exps.contains_key("k"));
+        assert!(exps.contains_key(b"k".as_slice()));
     }
 
     // 4. test_set_get_flag - SET with GET flag
@@ -1531,7 +1531,7 @@ mod tests {
 
         // Expiration should be set
         let exps = store.expirations.read().await;
-        assert!(exps.contains_key("k"));
+        assert!(exps.contains_key(b"k".as_slice()));
     }
 
     // 16. test_psetex - PSETEX
@@ -1552,7 +1552,7 @@ mod tests {
         assert_eq!(res, RespValue::BulkString(Some(b"val".to_vec())));
 
         let exps = store.expirations.read().await;
-        assert!(exps.contains_key("k"));
+        assert!(exps.contains_key(b"k".as_slice()));
     }
 
     // 17. test_getrange - GETRANGE
@@ -1666,7 +1666,7 @@ mod tests {
         // Verify expiration exists
         {
             let exps = store.expirations.read().await;
-            assert!(exps.contains_key("k"));
+            assert!(exps.contains_key(b"k".as_slice()));
         }
 
         // GETEX k PERSIST -> returns value and removes expiration
@@ -1678,7 +1678,7 @@ mod tests {
 
         // Expiration should be removed
         let exps = store.expirations.read().await;
-        assert!(!exps.contains_key("k"));
+        assert!(!exps.contains_key(b"k".as_slice()));
     }
 
     // 21. test_wrong_args - error handling for wrong argument counts
@@ -1844,5 +1844,327 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(res, RespValue::Error(_)));
+    }
+
+    fn raw(b: &[u8]) -> RespValue {
+        RespValue::BulkString(Some(b.to_vec()))
+    }
+
+    fn err(msg: &str) -> RespValue {
+        RespValue::Error(msg.to_string())
+    }
+
+    #[tokio::test]
+    async fn test_binary_safe_set_get() {
+        let store = DataStore::new();
+        let set_cmd = SetCommand::new(store.clone());
+        let get_cmd = GetCommand::new(store.clone());
+        let mget_cmd = MGetCommand::new(store.clone());
+        let strlen_cmd = StrlenCommand::new(store.clone());
+
+        set_cmd
+            .execute(vec![raw(b"\xff\x00key"), raw(b"\xff\xfe")])
+            .await
+            .unwrap();
+        let res = get_cmd.execute(vec![raw(b"\xff\x00key")]).await.unwrap();
+        assert_eq!(res, raw(b"\xff\xfe"));
+        let res = strlen_cmd.execute(vec![raw(b"\xff\x00key")]).await.unwrap();
+        assert_eq!(res, RespValue::Integer(2));
+        let res = mget_cmd
+            .execute(vec![raw(b"\xff\x00key"), raw(b"\xfe\x00key")])
+            .await
+            .unwrap();
+        assert_eq!(
+            res,
+            RespValue::Array(Some(vec![raw(b"\xff\xfe"), RespValue::BulkString(None)]))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_binary_append_getrange_setrange() {
+        let store = DataStore::new();
+        let append_cmd = AppendCommand::new(store.clone());
+        let getrange_cmd = GetRangeCommand::new(store.clone());
+        let setrange_cmd = SetRangeCommand::new(store.clone());
+        let get_cmd = GetCommand::new(store.clone());
+
+        append_cmd
+            .execute(vec![bulk("k"), raw(b"\xe4\xbd\xa0")])
+            .await
+            .unwrap();
+        let res = append_cmd
+            .execute(vec![bulk("k"), raw(b"\xff")])
+            .await
+            .unwrap();
+        assert_eq!(res, RespValue::Integer(4));
+
+        // Byte offsets, even in the middle of a multi-byte sequence
+        let res = getrange_cmd
+            .execute(vec![bulk("k"), bulk("1"), bulk("-1")])
+            .await
+            .unwrap();
+        assert_eq!(res, raw(b"\xbd\xa0\xff"));
+
+        let res = setrange_cmd
+            .execute(vec![bulk("k"), bulk("1"), raw(b"\x00\xfe")])
+            .await
+            .unwrap();
+        assert_eq!(res, RespValue::Integer(4));
+        let res = get_cmd.execute(vec![bulk("k")]).await.unwrap();
+        assert_eq!(res, raw(b"\xe4\x00\xfe\xff"));
+    }
+
+    #[tokio::test]
+    async fn test_setrange_limits() {
+        let store = DataStore::new();
+        let setrange_cmd = SetRangeCommand::new(store.clone());
+
+        let res = setrange_cmd
+            .execute(vec![bulk("k"), bulk("-1"), bulk("x")])
+            .await
+            .unwrap();
+        assert_eq!(res, err("ERR offset is out of range"));
+
+        let res = setrange_cmd
+            .execute(vec![bulk("k"), bulk("536870912"), bulk("x")])
+            .await
+            .unwrap();
+        assert_eq!(
+            res,
+            err("ERR string exceeds maximum allowed size (proto-max-bulk-len)")
+        );
+
+        let res = setrange_cmd
+            .execute(vec![bulk("k"), bulk("abc"), bulk("x")])
+            .await
+            .unwrap();
+        assert_eq!(res, err("ERR value is not an integer or out of range"));
+
+        // Empty value does not create the key
+        let res = setrange_cmd
+            .execute(vec![bulk("k"), bulk("100"), bulk("")])
+            .await
+            .unwrap();
+        assert_eq!(res, RespValue::Integer(0));
+        assert!(store.strings.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_incr_decr_overflow() {
+        let store = DataStore::new();
+        let set_cmd = SetCommand::new(store.clone());
+        let get_cmd = GetCommand::new(store.clone());
+        let overflow = err("ERR increment or decrement would overflow");
+
+        set_cmd
+            .execute(vec![bulk("max"), bulk(&i64::MAX.to_string())])
+            .await
+            .unwrap();
+        let res = IncrCommand::new(store.clone())
+            .execute(vec![bulk("max")])
+            .await
+            .unwrap();
+        assert_eq!(res, overflow);
+        let res = IncrByCommand::new(store.clone())
+            .execute(vec![bulk("max"), bulk("1")])
+            .await
+            .unwrap();
+        assert_eq!(res, overflow);
+        let res = get_cmd.execute(vec![bulk("max")]).await.unwrap();
+        assert_eq!(res, bulk(&i64::MAX.to_string()));
+
+        set_cmd
+            .execute(vec![bulk("min"), bulk(&i64::MIN.to_string())])
+            .await
+            .unwrap();
+        let res = DecrCommand::new(store.clone())
+            .execute(vec![bulk("min")])
+            .await
+            .unwrap();
+        assert_eq!(res, overflow);
+        let res = DecrByCommand::new(store.clone())
+            .execute(vec![bulk("min"), bulk("1")])
+            .await
+            .unwrap();
+        assert_eq!(res, overflow);
+
+        let res = DecrByCommand::new(store.clone())
+            .execute(vec![bulk("zero"), bulk(&i64::MIN.to_string())])
+            .await
+            .unwrap();
+        assert_eq!(res, err("ERR decrement would overflow"));
+
+        set_cmd
+            .execute(vec![bulk("bin"), raw(b"1\xff")])
+            .await
+            .unwrap();
+        let res = IncrCommand::new(store.clone())
+            .execute(vec![bulk("bin")])
+            .await
+            .unwrap();
+        assert_eq!(res, err("ERR value is not an integer or out of range"));
+    }
+
+    #[tokio::test]
+    async fn test_incrbyfloat_not_finite() {
+        let store = DataStore::new();
+        let set_cmd = SetCommand::new(store.clone());
+        let incrbyfloat_cmd = IncrByFloatCommand::new(store.clone());
+        let not_finite = err("ERR increment would produce NaN or Infinity");
+
+        let res = incrbyfloat_cmd
+            .execute(vec![bulk("k"), bulk("inf")])
+            .await
+            .unwrap();
+        assert_eq!(res, not_finite);
+        assert!(store.strings.read().await.is_empty());
+
+        set_cmd
+            .execute(vec![bulk("k"), bulk("1.7e308")])
+            .await
+            .unwrap();
+        let res = incrbyfloat_cmd
+            .execute(vec![bulk("k"), bulk("1.7e308")])
+            .await
+            .unwrap();
+        assert_eq!(res, not_finite);
+
+        let res = incrbyfloat_cmd
+            .execute(vec![bulk("k"), bulk("nan")])
+            .await
+            .unwrap();
+        assert_eq!(res, err("ERR value is not a valid float"));
+    }
+
+    #[tokio::test]
+    async fn test_expire_overflow() {
+        let store = DataStore::new();
+        let huge = u64::MAX.to_string();
+
+        let res = SetCommand::new(store.clone())
+            .execute(vec![bulk("k"), bulk("v"), bulk("EX"), bulk(&huge)])
+            .await
+            .unwrap();
+        assert_eq!(res, err("ERR invalid expire time in 'set' command"));
+        assert!(store.strings.read().await.is_empty());
+
+        let res = SetExCommand::new(store.clone())
+            .execute(vec![bulk("k"), bulk(&huge), bulk("v")])
+            .await
+            .unwrap();
+        assert_eq!(res, err("ERR invalid expire time in 'setex' command"));
+        assert!(store.strings.read().await.is_empty());
+
+        SetCommand::new(store.clone())
+            .execute(vec![bulk("k"), bulk("v")])
+            .await
+            .unwrap();
+        let getex_cmd = GetExCommand::new(store.clone());
+        for flag in ["EX", "EXAT"] {
+            let res = getex_cmd
+                .execute(vec![bulk("k"), bulk(flag), bulk(&huge)])
+                .await
+                .unwrap();
+            assert_eq!(res, err("ERR invalid expire time in 'getex' command"));
+        }
+        assert!(store.expirations.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_set_family_replaces_other_types() {
+        use std::collections::HashSet;
+        let store = DataStore::new();
+        let set_member = || HashSet::from([b"m".to_vec()]);
+        store.sets.write().await.insert(b"k".to_vec(), set_member());
+
+        let set = SetCommand::new(store.clone());
+        assert_eq!(
+            set.execute(vec![bulk("k"), bulk("v"), bulk("NX")])
+                .await
+                .unwrap(),
+            RespValue::BulkString(None)
+        );
+        assert_eq!(
+            set.execute(vec![bulk("k"), bulk("v"), bulk("GET")])
+                .await
+                .unwrap(),
+            err(WRONGTYPE)
+        );
+        assert!(store.sets.read().await.contains_key(b"k".as_slice()));
+
+        assert_eq!(
+            set.execute(vec![bulk("k"), bulk("v"), bulk("XX")])
+                .await
+                .unwrap(),
+            RespValue::SimpleString("OK".to_string())
+        );
+        assert!(store.sets.read().await.is_empty());
+        assert_eq!(store.key_type(b"k").await, Some(KeyType::String));
+
+        store
+            .lists
+            .write()
+            .await
+            .insert(b"l".to_vec(), vec![b"a".to_vec()].into());
+        let setnx = SetNxCommand::new(store.clone());
+        assert_eq!(
+            setnx.execute(vec![bulk("l"), bulk("v")]).await.unwrap(),
+            RespValue::Integer(0)
+        );
+        let msetnx = MSetNxCommand::new(store.clone());
+        assert_eq!(
+            msetnx
+                .execute(vec![bulk("new"), bulk("1"), bulk("l"), bulk("2")])
+                .await
+                .unwrap(),
+            RespValue::Integer(0)
+        );
+        assert!(!store.strings.read().await.contains_key(b"new".as_slice()));
+
+        let setex = SetExCommand::new(store.clone());
+        setex
+            .execute(vec![bulk("l"), bulk("100"), bulk("v")])
+            .await
+            .unwrap();
+        assert_eq!(store.key_type(b"l").await, Some(KeyType::String));
+        assert!(store.lists.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_mset_replaces_types_and_clears_ttl() {
+        let store = DataStore::new();
+        store
+            .lists
+            .write()
+            .await
+            .insert(b"a".to_vec(), vec![b"x".to_vec()].into());
+        store
+            .strings
+            .write()
+            .await
+            .insert(b"b".to_vec(), b"old".to_vec());
+        store
+            .expirations
+            .write()
+            .await
+            .insert(b"b".to_vec(), Instant::now() + Duration::from_secs(60));
+
+        let mset = MSetCommand::new(store.clone());
+        mset.execute(vec![bulk("a"), bulk("1"), bulk("b"), bulk("2")])
+            .await
+            .unwrap();
+        assert!(store.lists.read().await.is_empty());
+        assert!(store.expirations.read().await.is_empty());
+        assert_eq!(
+            store.strings.read().await.get(b"a".as_slice()),
+            Some(&b"1".to_vec())
+        );
+
+        let res = mset
+            .execute(vec![bulk("c"), bulk("1"), bulk("d"), RespValue::Integer(1)])
+            .await
+            .unwrap();
+        assert!(matches!(res, RespValue::Error(_)));
+        assert!(!store.strings.read().await.contains_key(b"c".as_slice()));
     }
 }

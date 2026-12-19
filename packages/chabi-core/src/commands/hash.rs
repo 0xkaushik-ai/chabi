@@ -1,15 +1,8 @@
-use crate::commands::CommandHandler;
+use crate::commands::{arg_bytes, arg_str, bulk, glob_match, parse_f64, parse_i64, CommandHandler};
 use crate::resp::RespValue;
 use crate::storage::DataStore;
 use crate::Result;
 use async_trait::async_trait;
-
-fn extract_string(val: &RespValue) -> Option<String> {
-    match val {
-        RespValue::BulkString(Some(bytes)) => Some(String::from_utf8_lossy(bytes).to_string()),
-        _ => None,
-    }
-}
 
 // --- HSET ---
 
@@ -32,7 +25,7 @@ impl CommandHandler for HSetCommand {
                 "ERR wrong number of arguments for 'hset' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
@@ -40,11 +33,11 @@ impl CommandHandler for HSetCommand {
         let hash = store.entry(key).or_default();
         let mut added = 0i64;
         for chunk in args[1..].chunks(2) {
-            let field = match extract_string(&chunk[0]) {
+            let field = match arg_bytes(&chunk[0]) {
                 Some(f) => f,
                 None => return Ok(RespValue::Error("ERR invalid field".to_string())),
             };
-            let value = match extract_string(&chunk[1]) {
+            let value = match arg_bytes(&chunk[1]) {
                 Some(v) => v,
                 None => return Ok(RespValue::Error("ERR invalid value".to_string())),
             };
@@ -77,17 +70,17 @@ impl CommandHandler for HGetCommand {
                 "ERR wrong number of arguments for 'hget' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let field = match extract_string(&args[1]) {
+        let field = match arg_bytes(&args[1]) {
             Some(f) => f,
             None => return Ok(RespValue::Error("ERR invalid field".to_string())),
         };
         let store = self.store.hashes.read().await;
         match store.get(&key).and_then(|h| h.get(&field)) {
-            Some(v) => Ok(RespValue::BulkString(Some(v.as_bytes().to_vec()))),
+            Some(v) => Ok(bulk(v.clone())),
             None => Ok(RespValue::BulkString(None)),
         }
     }
@@ -114,7 +107,7 @@ impl CommandHandler for HGetAllCommand {
                 "ERR wrong number of arguments for 'hgetall' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
@@ -123,8 +116,8 @@ impl CommandHandler for HGetAllCommand {
             Some(hash) => {
                 let mut result = Vec::new();
                 for (field, value) in hash.iter() {
-                    result.push(RespValue::BulkString(Some(field.as_bytes().to_vec())));
-                    result.push(RespValue::BulkString(Some(value.as_bytes().to_vec())));
+                    result.push(bulk(field.to_vec()));
+                    result.push(bulk(value.to_vec()));
                 }
                 Ok(RespValue::Array(Some(result)))
             }
@@ -154,11 +147,11 @@ impl CommandHandler for HExistsCommand {
                 "ERR wrong number of arguments for 'hexists' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let field = match extract_string(&args[1]) {
+        let field = match arg_bytes(&args[1]) {
             Some(f) => f,
             None => return Ok(RespValue::Error("ERR invalid field".to_string())),
         };
@@ -194,7 +187,7 @@ impl CommandHandler for HDelCommand {
                 "ERR wrong number of arguments for 'hdel' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
@@ -203,7 +196,7 @@ impl CommandHandler for HDelCommand {
             Some(hash) => {
                 let mut deleted = 0i64;
                 for arg in args.iter().skip(1) {
-                    let field = match extract_string(arg) {
+                    let field = match arg_bytes(arg) {
                         Some(f) => f,
                         None => return Ok(RespValue::Error("ERR invalid field".to_string())),
                     };
@@ -242,7 +235,7 @@ impl CommandHandler for HLenCommand {
                 "ERR wrong number of arguments for 'hlen' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
@@ -275,17 +268,14 @@ impl CommandHandler for HKeysCommand {
                 "ERR wrong number of arguments for 'hkeys' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
         let store = self.store.hashes.read().await;
         match store.get(&key) {
             Some(hash) => {
-                let keys: Vec<RespValue> = hash
-                    .keys()
-                    .map(|k| RespValue::BulkString(Some(k.as_bytes().to_vec())))
-                    .collect();
+                let keys: Vec<RespValue> = hash.keys().map(|k| bulk(k.clone())).collect();
                 Ok(RespValue::Array(Some(keys)))
             }
             None => Ok(RespValue::Array(Some(vec![]))),
@@ -314,17 +304,14 @@ impl CommandHandler for HValsCommand {
                 "ERR wrong number of arguments for 'hvals' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
         let store = self.store.hashes.read().await;
         match store.get(&key) {
             Some(hash) => {
-                let values: Vec<RespValue> = hash
-                    .values()
-                    .map(|v| RespValue::BulkString(Some(v.as_bytes().to_vec())))
-                    .collect();
+                let values: Vec<RespValue> = hash.values().map(|v| bulk(v.clone())).collect();
                 Ok(RespValue::Array(Some(values)))
             }
             None => Ok(RespValue::Array(Some(vec![]))),
@@ -353,7 +340,7 @@ impl CommandHandler for HMGetCommand {
                 "ERR wrong number of arguments for 'hmget' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
@@ -362,12 +349,12 @@ impl CommandHandler for HMGetCommand {
         let results: Vec<RespValue> = args[1..]
             .iter()
             .map(|arg| {
-                let field = match extract_string(arg) {
+                let field = match arg_bytes(arg) {
                     Some(f) => f,
                     None => return RespValue::BulkString(None),
                 };
                 match hash.and_then(|h| h.get(&field)) {
-                    Some(v) => RespValue::BulkString(Some(v.as_bytes().to_vec())),
+                    Some(v) => bulk(v.clone()),
                     None => RespValue::BulkString(None),
                 }
             })
@@ -397,15 +384,15 @@ impl CommandHandler for HIncrByCommand {
                 "ERR wrong number of arguments for 'hincrby' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let field = match extract_string(&args[1]) {
+        let field = match arg_bytes(&args[1]) {
             Some(f) => f,
             None => return Ok(RespValue::Error("ERR invalid field".to_string())),
         };
-        let increment: i64 = match extract_string(&args[2]).and_then(|s| s.parse().ok()) {
+        let increment = match arg_bytes(&args[2]).and_then(|s| parse_i64(&s)) {
             Some(v) => v,
             None => {
                 return Ok(RespValue::Error(
@@ -414,10 +401,29 @@ impl CommandHandler for HIncrByCommand {
             }
         };
         let mut store = self.store.hashes.write().await;
-        let hash = store.entry(key).or_default();
-        let current: i64 = hash.get(&field).and_then(|v| v.parse().ok()).unwrap_or(0);
-        let new_val = current + increment;
-        hash.insert(field, new_val.to_string());
+        let current = match store.get(&key).and_then(|h| h.get(&field)) {
+            None => 0,
+            Some(v) => match parse_i64(v) {
+                Some(n) => n,
+                None => {
+                    return Ok(RespValue::Error(
+                        "ERR hash value is not an integer".to_string(),
+                    ))
+                }
+            },
+        };
+        let new_val = match current.checked_add(increment) {
+            Some(v) => v,
+            None => {
+                return Ok(RespValue::Error(
+                    "ERR increment or decrement would overflow".to_string(),
+                ))
+            }
+        };
+        store
+            .entry(key)
+            .or_default()
+            .insert(field, new_val.to_string().into_bytes());
         Ok(RespValue::Integer(new_val))
     }
 }
@@ -443,15 +449,15 @@ impl CommandHandler for HIncrByFloatCommand {
                 "ERR wrong number of arguments for 'hincrbyfloat' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let field = match extract_string(&args[1]) {
+        let field = match arg_bytes(&args[1]) {
             Some(f) => f,
             None => return Ok(RespValue::Error("ERR invalid field".to_string())),
         };
-        let increment: f64 = match extract_string(&args[2]).and_then(|s| s.parse().ok()) {
+        let increment = match arg_bytes(&args[2]).and_then(|s| parse_f64(&s)) {
             Some(v) => v,
             None => {
                 return Ok(RespValue::Error(
@@ -460,12 +466,26 @@ impl CommandHandler for HIncrByFloatCommand {
             }
         };
         let mut store = self.store.hashes.write().await;
-        let hash = store.entry(key).or_default();
-        let current: f64 = hash.get(&field).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+        let current = match store.get(&key).and_then(|h| h.get(&field)) {
+            None => 0.0,
+            Some(v) => match parse_f64(v) {
+                Some(n) => n,
+                None => {
+                    return Ok(RespValue::Error(
+                        "ERR hash value is not a float".to_string(),
+                    ))
+                }
+            },
+        };
         let new_val = current + increment;
-        let s = format!("{}", new_val);
-        hash.insert(field, s.clone());
-        Ok(RespValue::BulkString(Some(s.into_bytes())))
+        if !new_val.is_finite() {
+            return Ok(RespValue::Error(
+                "ERR increment would produce NaN or Infinity".to_string(),
+            ));
+        }
+        let s = format!("{}", new_val).into_bytes();
+        store.entry(key).or_default().insert(field, s.clone());
+        Ok(bulk(s))
     }
 }
 
@@ -490,15 +510,15 @@ impl CommandHandler for HSetNxCommand {
                 "ERR wrong number of arguments for 'hsetnx' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let field = match extract_string(&args[1]) {
+        let field = match arg_bytes(&args[1]) {
             Some(f) => f,
             None => return Ok(RespValue::Error("ERR invalid field".to_string())),
         };
-        let value = match extract_string(&args[2]) {
+        let value = match arg_bytes(&args[2]) {
             Some(v) => v,
             None => return Ok(RespValue::Error("ERR invalid value".to_string())),
         };
@@ -534,11 +554,11 @@ impl CommandHandler for HStrLenCommand {
                 "ERR wrong number of arguments for 'hstrlen' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let field = match extract_string(&args[1]) {
+        let field = match arg_bytes(&args[1]) {
             Some(f) => f,
             None => return Ok(RespValue::Error("ERR invalid field".to_string())),
         };
@@ -551,42 +571,6 @@ impl CommandHandler for HStrLenCommand {
 }
 
 // --- HSCAN ---
-
-fn glob_match(pattern: &str, value: &str) -> bool {
-    let p = pattern.as_bytes();
-    let v = value.as_bytes();
-    glob_match_bytes(p, 0, v, 0)
-}
-
-fn glob_match_bytes(p: &[u8], pi: usize, v: &[u8], vi: usize) -> bool {
-    if pi == p.len() {
-        return vi == v.len();
-    }
-    match p[pi] {
-        b'*' => {
-            for i in vi..=v.len() {
-                if glob_match_bytes(p, pi + 1, v, i) {
-                    return true;
-                }
-            }
-            false
-        }
-        b'?' => {
-            if vi < v.len() {
-                glob_match_bytes(p, pi + 1, v, vi + 1)
-            } else {
-                false
-            }
-        }
-        c => {
-            if vi < v.len() && c == v[vi] {
-                glob_match_bytes(p, pi + 1, v, vi + 1)
-            } else {
-                false
-            }
-        }
-    }
-}
 
 #[derive(Clone)]
 pub struct HScanCommand {
@@ -607,19 +591,19 @@ impl CommandHandler for HScanCommand {
                 "ERR wrong number of arguments for 'hscan' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let cursor: usize = match extract_string(&args[1]).and_then(|s| s.parse().ok()) {
+        let cursor: usize = match arg_str(&args[1]).and_then(|s| s.parse().ok()) {
             Some(v) => v,
             None => return Ok(RespValue::Error("ERR invalid cursor".to_string())),
         };
-        let mut pattern: Option<String> = None;
+        let mut pattern: Option<Vec<u8>> = None;
         let mut count: usize = 10;
         let mut i = 2;
         while i < args.len() {
-            let flag = match extract_string(&args[i]) {
+            let flag = match arg_str(&args[i]) {
                 Some(f) => f.to_uppercase(),
                 None => {
                     i += 1;
@@ -629,11 +613,13 @@ impl CommandHandler for HScanCommand {
             match flag.as_str() {
                 "MATCH" => {
                     i += 1;
-                    pattern = extract_string(&args[i]);
+                    pattern = args.get(i).and_then(arg_bytes);
                 }
                 "COUNT" => {
                     i += 1;
-                    count = extract_string(&args[i])
+                    count = args
+                        .get(i)
+                        .and_then(arg_str)
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(10);
                 }
@@ -645,10 +631,10 @@ impl CommandHandler for HScanCommand {
         let store = self.store.hashes.read().await;
         match store.get(&key) {
             Some(hash) => {
-                let mut fields: Vec<(&String, &String)> = hash.iter().collect();
-                fields.sort_by_key(|(k, _)| k.as_str());
+                let mut fields: Vec<(&Vec<u8>, &Vec<u8>)> = hash.iter().collect();
+                fields.sort_by_key(|(k, _)| *k);
 
-                let filtered: Vec<(&String, &String)> = if let Some(ref pat) = pattern {
+                let filtered: Vec<(&Vec<u8>, &Vec<u8>)> = if let Some(ref pat) = pattern {
                     fields
                         .into_iter()
                         .filter(|(k, _)| glob_match(pat, k))
@@ -658,14 +644,14 @@ impl CommandHandler for HScanCommand {
                 };
 
                 let start = cursor;
-                let end = (start + count).min(filtered.len());
+                let end = start.saturating_add(count).min(filtered.len());
                 let next_cursor = if end >= filtered.len() { 0 } else { end };
 
                 let mut items = Vec::new();
                 if start < filtered.len() {
                     for (field, value) in &filtered[start..end] {
-                        items.push(RespValue::BulkString(Some(field.as_bytes().to_vec())));
-                        items.push(RespValue::BulkString(Some(value.as_bytes().to_vec())));
+                        items.push(bulk(field.to_vec()));
+                        items.push(bulk(value.to_vec()));
                     }
                 }
 
@@ -703,31 +689,37 @@ impl CommandHandler for HRandFieldCommand {
                 "ERR wrong number of arguments for 'hrandfield' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
         let count: Option<i64> = if args.len() >= 2 {
-            extract_string(&args[1]).and_then(|s| s.parse().ok())
+            arg_str(&args[1]).and_then(|s| s.parse().ok())
         } else {
             None
         };
         let withvalues = args.len() >= 3
-            && extract_string(&args[2])
+            && arg_str(&args[2])
                 .map(|s| s.to_uppercase() == "WITHVALUES")
                 .unwrap_or(false);
+        if let Some(n) = count {
+            let limit = if withvalues { i64::MAX / 2 } else { i64::MAX };
+            if n == i64::MIN || n.abs() > limit {
+                return Ok(RespValue::Error("ERR value is out of range".to_string()));
+            }
+        }
 
         let store = self.store.hashes.read().await;
         match store.get(&key) {
             Some(hash) if !hash.is_empty() => {
                 use rand::seq::SliceRandom;
-                let fields: Vec<(&String, &String)> = hash.iter().collect();
+                let fields: Vec<(&Vec<u8>, &Vec<u8>)> = hash.iter().collect();
 
                 match count {
                     None => {
                         let mut rng = rand::thread_rng();
                         let (field, _) = fields.choose(&mut rng).unwrap();
-                        Ok(RespValue::BulkString(Some(field.as_bytes().to_vec())))
+                        Ok(bulk(field.to_vec()))
                     }
                     Some(n) if n >= 0 => {
                         let mut rng = rand::thread_rng();
@@ -738,9 +730,9 @@ impl CommandHandler for HRandFieldCommand {
                         let mut result = Vec::new();
                         for idx in indices {
                             let (field, value) = &fields[idx];
-                            result.push(RespValue::BulkString(Some(field.as_bytes().to_vec())));
+                            result.push(bulk(field.to_vec()));
                             if withvalues {
-                                result.push(RespValue::BulkString(Some(value.as_bytes().to_vec())));
+                                result.push(bulk(value.to_vec()));
                             }
                         }
                         Ok(RespValue::Array(Some(result)))
@@ -749,14 +741,14 @@ impl CommandHandler for HRandFieldCommand {
                         // Negative count: allow duplicates
                         use rand::Rng;
                         let mut rng = rand::thread_rng();
-                        let abs_n = (-n) as usize;
+                        let abs_n = n.unsigned_abs() as usize;
                         let mut result = Vec::new();
                         for _ in 0..abs_n {
                             let idx = rng.gen_range(0..fields.len());
                             let (field, value) = &fields[idx];
-                            result.push(RespValue::BulkString(Some(field.as_bytes().to_vec())));
+                            result.push(bulk(field.to_vec()));
                             if withvalues {
-                                result.push(RespValue::BulkString(Some(value.as_bytes().to_vec())));
+                                result.push(bulk(value.to_vec()));
                             }
                         }
                         Ok(RespValue::Array(Some(result)))
@@ -1301,5 +1293,224 @@ mod tests {
         // Non-existent key without count
         let result = cmd.execute(vec![bulk("nokey")]).await.unwrap();
         assert_eq!(result, RespValue::BulkString(None));
+    }
+
+    fn raw(b: &[u8]) -> RespValue {
+        RespValue::BulkString(Some(b.to_vec()))
+    }
+
+    fn err(msg: &str) -> RespValue {
+        RespValue::Error(msg.to_string())
+    }
+
+    #[tokio::test]
+    async fn test_binary_fields_and_values() {
+        let store = DataStore::new();
+        let key = b"k\xff\x00".as_slice();
+        let field = b"\xfe\xff".as_slice();
+        let value = b"\x00\x80\xff".as_slice();
+
+        let hset = HSetCommand::new(store.clone());
+        let result = hset
+            .execute(vec![raw(key), raw(field), raw(value)])
+            .await
+            .unwrap();
+        assert_eq!(result, RespValue::Integer(1));
+
+        let hget = HGetCommand::new(store.clone());
+        let result = hget.execute(vec![raw(key), raw(field)]).await.unwrap();
+        assert_eq!(result, raw(value));
+
+        let hstrlen = HStrLenCommand::new(store.clone());
+        let result = hstrlen.execute(vec![raw(key), raw(field)]).await.unwrap();
+        assert_eq!(result, RespValue::Integer(3));
+
+        let hgetall = HGetAllCommand::new(store.clone());
+        let result = hgetall.execute(vec![raw(key)]).await.unwrap();
+        assert_eq!(result, RespValue::Array(Some(vec![raw(field), raw(value)])));
+
+        // A lossy conversion would map both fields to the same replacement char
+        hset.execute(vec![raw(key), raw(b"\xfd\xff"), raw(b"x")])
+            .await
+            .unwrap();
+        let hlen = HLenCommand::new(store.clone());
+        let result = hlen.execute(vec![raw(key)]).await.unwrap();
+        assert_eq!(result, RespValue::Integer(2));
+    }
+
+    #[tokio::test]
+    async fn test_hscan_match_binary() {
+        let store = DataStore::new();
+        let hset = HSetCommand::new(store.clone());
+        hset.execute(vec![
+            bulk("h"),
+            raw(b"a\xff1"),
+            bulk("1"),
+            raw(b"b\xff2"),
+            bulk("2"),
+            bulk("a-plain"),
+            bulk("3"),
+        ])
+        .await
+        .unwrap();
+
+        let cmd = HScanCommand::new(store.clone());
+        let result = cmd
+            .execute(vec![bulk("h"), bulk("0"), bulk("MATCH"), raw(b"?\xff*")])
+            .await
+            .unwrap();
+        assert_eq!(
+            result,
+            RespValue::Array(Some(vec![
+                bulk("0"),
+                RespValue::Array(Some(vec![
+                    raw(b"a\xff1"),
+                    bulk("1"),
+                    raw(b"b\xff2"),
+                    bulk("2"),
+                ])),
+            ]))
+        );
+
+        // MATCH without a pattern must not panic
+        let result = cmd
+            .execute(vec![bulk("h"), bulk("0"), bulk("MATCH")])
+            .await
+            .unwrap();
+        assert!(matches!(result, RespValue::Array(Some(_))));
+    }
+
+    #[tokio::test]
+    async fn test_hdel_removes_empty_hash() {
+        let store = DataStore::new();
+        seed_hash(&store, "h", &[("a", "1"), ("b", "2")]).await;
+
+        let cmd = HDelCommand::new(store.clone());
+        let result = cmd.execute(vec![bulk("h"), bulk("a")]).await.unwrap();
+        assert_eq!(result, RespValue::Integer(1));
+        assert!(store.hashes.read().await.contains_key(b"h".as_slice()));
+
+        let result = cmd.execute(vec![bulk("h"), bulk("b")]).await.unwrap();
+        assert_eq!(result, RespValue::Integer(1));
+        assert!(!store.hashes.read().await.contains_key(b"h".as_slice()));
+    }
+
+    #[tokio::test]
+    async fn test_hincrby_overflow() {
+        let store = DataStore::new();
+        seed_hash(&store, "h", &[("n", "9223372036854775807")]).await;
+
+        let cmd = HIncrByCommand::new(store.clone());
+        let result = cmd
+            .execute(vec![bulk("h"), bulk("n"), bulk("1")])
+            .await
+            .unwrap();
+        assert_eq!(result, err("ERR increment or decrement would overflow"));
+
+        // Value is left unchanged
+        let hget = HGetCommand::new(store.clone());
+        let result = hget.execute(vec![bulk("h"), bulk("n")]).await.unwrap();
+        assert_eq!(result, bulk("9223372036854775807"));
+
+        let result = cmd
+            .execute(vec![bulk("h"), bulk("m"), bulk("-9223372036854775808")])
+            .await
+            .unwrap();
+        assert_eq!(result, RespValue::Integer(i64::MIN));
+        let result = cmd
+            .execute(vec![bulk("h"), bulk("m"), bulk("-1")])
+            .await
+            .unwrap();
+        assert_eq!(result, err("ERR increment or decrement would overflow"));
+
+        let result = cmd
+            .execute(vec![bulk("h"), bulk("n"), bulk("abc")])
+            .await
+            .unwrap();
+        assert_eq!(result, err("ERR value is not an integer or out of range"));
+    }
+
+    #[tokio::test]
+    async fn test_hincrbyfloat_non_finite() {
+        let store = DataStore::new();
+        let cmd = HIncrByFloatCommand::new(store.clone());
+
+        let result = cmd
+            .execute(vec![bulk("h"), bulk("f"), bulk("inf")])
+            .await
+            .unwrap();
+        assert_eq!(result, err("ERR increment would produce NaN or Infinity"));
+        // The failed increment must not leave an empty hash behind
+        assert!(!store.hashes.read().await.contains_key(b"h".as_slice()));
+
+        seed_hash(&store, "h", &[("f", "1.7976931348623157e308")]).await;
+        let result = cmd
+            .execute(vec![bulk("h"), bulk("f"), bulk("1.7976931348623157e308")])
+            .await
+            .unwrap();
+        assert_eq!(result, err("ERR increment would produce NaN or Infinity"));
+
+        let result = cmd
+            .execute(vec![bulk("h"), bulk("f"), bulk("nan")])
+            .await
+            .unwrap();
+        assert_eq!(result, err("ERR value is not a valid float"));
+    }
+
+    #[tokio::test]
+    async fn test_hrandfield_extreme_count() {
+        let store = DataStore::new();
+        seed_hash(&store, "h", &[("a", "1")]).await;
+        let cmd = HRandFieldCommand::new(store.clone());
+
+        let result = cmd
+            .execute(vec![bulk("h"), bulk("-9223372036854775808")])
+            .await
+            .unwrap();
+        assert_eq!(result, err("ERR value is out of range"));
+
+        let result = cmd
+            .execute(vec![
+                bulk("h"),
+                bulk("9223372036854775807"),
+                bulk("WITHVALUES"),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(result, err("ERR value is out of range"));
+
+        // Large positive count without WITHVALUES is clamped to the hash size
+        let result = cmd
+            .execute(vec![bulk("h"), bulk("9223372036854775807")])
+            .await
+            .unwrap();
+        assert_eq!(result, RespValue::Array(Some(vec![bulk("a")])));
+    }
+
+    #[tokio::test]
+    async fn test_hincrby_on_non_numeric_value() {
+        let store = DataStore::new();
+        seed_hash(&store, "h", &[("f", "abc")]).await;
+        let res = HIncrByCommand::new(store.clone())
+            .execute(vec![bulk("h"), bulk("f"), bulk("1")])
+            .await
+            .unwrap();
+        assert_eq!(
+            res,
+            RespValue::Error("ERR hash value is not an integer".to_string())
+        );
+        let res = HIncrByFloatCommand::new(store.clone())
+            .execute(vec![bulk("h"), bulk("f"), bulk("1.5")])
+            .await
+            .unwrap();
+        assert_eq!(
+            res,
+            RespValue::Error("ERR hash value is not a float".to_string())
+        );
+        let hashes = store.hashes.read().await;
+        assert_eq!(
+            hashes.get(b"h".as_slice()).unwrap().get(b"f".as_slice()),
+            Some(&b"abc".to_vec())
+        );
     }
 }

@@ -19,6 +19,14 @@ struct Args {
     /// Snapshot interval in seconds
     #[arg(long, default_value_t = 60)]
     snapshot_interval_secs: u64,
+
+    /// Password clients must send with AUTH (env: REQUIREPASS)
+    #[arg(long)]
+    requirepass: Option<String>,
+
+    /// Bearer token that enables GET /snapshot on the HTTP port (env: HTTP_SNAPSHOT_TOKEN)
+    #[arg(long)]
+    http_snapshot_token: Option<String>,
 }
 
 fn parse_bind_host() -> [u8; 4] {
@@ -117,13 +125,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         redis_port,
         http_port
     );
-    server::run_server(
+    let requirepass = args.requirepass.or_else(|| env::var("REQUIREPASS").ok());
+    if requirepass.is_none() {
+        tracing::warn!("no password set (--requirepass / REQUIREPASS); any client that can reach the port has full access");
+    }
+    let http_snapshot_token = args
+        .http_snapshot_token
+        .or_else(|| env::var("HTTP_SNAPSHOT_TOKEN").ok());
+
+    server::run_server(server::ServerConfig {
         redis_port,
         http_port,
         snapshot_path,
         snapshot_interval_secs,
         bind_host,
-    )
+        requirepass,
+        http_snapshot_token,
+    })
     .await
 }
 

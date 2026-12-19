@@ -110,14 +110,7 @@ impl FlushDbCommand {
 #[async_trait]
 impl CommandHandler for FlushDbCommand {
     async fn execute(&self, _args: Vec<RespValue>) -> Result<RespValue> {
-        self.store.strings.write().await.clear();
-        self.store.lists.write().await.clear();
-        self.store.sets.write().await.clear();
-        self.store.hashes.write().await.clear();
-        self.store.sorted_sets.write().await.clear();
-        self.store.hll.write().await.clear();
-        self.store.bitmaps.write().await.clear();
-        self.store.expirations.write().await.clear();
+        self.store.flush().await;
         Ok(RespValue::SimpleString("OK".to_string()))
     }
 }
@@ -296,7 +289,7 @@ mod tests {
             .lists
             .write()
             .await
-            .insert("l1".into(), vec!["a".into()]);
+            .insert("l1".into(), vec!["a".into()].into());
         let cmd = DbSizeCommand::new(store);
         let r = cmd.execute(vec![]).await.unwrap();
         assert_eq!(r, RespValue::Integer(2));
@@ -310,7 +303,7 @@ mod tests {
             .lists
             .write()
             .await
-            .insert("l1".into(), vec!["a".into()]);
+            .insert("l1".into(), vec!["a".into()].into());
         store
             .sets
             .write()

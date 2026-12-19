@@ -1,15 +1,8 @@
-use crate::commands::CommandHandler;
+use crate::commands::{arg_bytes, CommandHandler};
 use crate::resp::RespValue;
 use crate::storage::DataStore;
 use crate::Result;
 use async_trait::async_trait;
-
-fn extract_string(val: &RespValue) -> Option<String> {
-    match val {
-        RespValue::BulkString(Some(bytes)) => Some(String::from_utf8_lossy(bytes).to_string()),
-        _ => None,
-    }
-}
 
 // Simple HyperLogLog stub using HashSet for exact counting
 // A production implementation would use the HLL algorithm with 16384 registers
@@ -33,7 +26,7 @@ impl CommandHandler for PfAddCommand {
                 "ERR wrong number of arguments for 'pfadd' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
@@ -43,9 +36,9 @@ impl CommandHandler for PfAddCommand {
 
         let mut changed = false;
         for arg in args.iter().skip(1) {
-            if let Some(elem) = extract_string(arg) {
+            if let Some(elem) = arg_bytes(arg) {
                 // Simple approach: store hashed elements
-                let hash = simple_hash(elem.as_bytes());
+                let hash = simple_hash(&elem);
                 let hash_bytes = hash.to_le_bytes();
                 if !hll.windows(8).any(|w| w == hash_bytes) {
                     hll.extend_from_slice(&hash_bytes);
@@ -81,7 +74,7 @@ impl CommandHandler for PfCountCommand {
         let store = self.store.hll.read().await;
         let mut total = 0i64;
         for arg in &args {
-            let key = match extract_string(arg) {
+            let key = match arg_bytes(arg) {
                 Some(k) => k,
                 None => continue,
             };
@@ -112,7 +105,7 @@ impl CommandHandler for PfMergeCommand {
                 "ERR wrong number of arguments for 'pfmerge' command".to_string(),
             ));
         }
-        let dest = match extract_string(&args[0]) {
+        let dest = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
@@ -121,7 +114,7 @@ impl CommandHandler for PfMergeCommand {
         let mut merged: Vec<u8> = store.get(&dest).cloned().unwrap_or_default();
 
         for arg in args.iter().skip(1) {
-            let key = match extract_string(arg) {
+            let key = match arg_bytes(arg) {
                 Some(k) => k,
                 None => continue,
             };
@@ -222,5 +215,26 @@ mod tests {
         let pfcount = PfCountCommand::new(store);
         let r = pfcount.execute(vec![bulk("nokey")]).await.unwrap();
         assert_eq!(r, RespValue::Integer(0));
+    }
+
+    #[tokio::test]
+    async fn test_pfadd_binary_elements() {
+        let store = DataStore::new();
+        let pfadd = PfAddCommand::new(store.clone());
+        let pfcount = PfCountCommand::new(store.clone());
+        let key = RespValue::BulkString(Some(b"\xffhll".to_vec()));
+        // Invalid UTF-8 elements must not collapse into the same value
+        let r = pfadd
+            .execute(vec![
+                key.clone(),
+                RespValue::BulkString(Some(vec![0xff])),
+                RespValue::BulkString(Some(vec![0xfe])),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(r, RespValue::Integer(1));
+        let r = pfcount.execute(vec![key]).await.unwrap();
+        assert_eq!(r, RespValue::Integer(2));
+        assert!(store.hll.read().await.contains_key(b"\xffhll".as_slice()));
     }
 }

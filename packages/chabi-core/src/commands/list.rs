@@ -1,14 +1,67 @@
-use crate::commands::CommandHandler;
+use crate::commands::{arg_bytes, arg_str, bulk, parse_i64, CommandHandler};
 use crate::resp::RespValue;
 use crate::storage::DataStore;
 use crate::Result;
 use async_trait::async_trait;
 
-fn extract_string(val: &RespValue) -> Option<String> {
+fn arg_int(val: &RespValue) -> Option<i64> {
     match val {
-        RespValue::BulkString(Some(bytes)) => Some(String::from_utf8_lossy(bytes).to_string()),
+        RespValue::BulkString(Some(bytes)) => parse_i64(bytes),
         _ => None,
     }
+}
+
+/// Resolves Redis-style start/stop indices against a list length.
+/// Returns the inclusive range to keep, or None if it is empty.
+fn resolve_range(start: i64, stop: i64, len: usize) -> Option<(usize, usize)> {
+    let len = len as i64;
+    let s = if start < 0 {
+        len.saturating_add(start)
+    } else {
+        start
+    }
+    .max(0);
+    let e = if stop < 0 {
+        len.saturating_add(stop)
+    } else {
+        stop
+    }
+    .min(len - 1);
+    if s > e || s >= len {
+        None
+    } else {
+        Some((s as usize, e as usize))
+    }
+}
+
+fn resolve_index(index: i64, len: usize) -> Option<usize> {
+    let len = len as i64;
+    let idx = if index < 0 {
+        len.saturating_add(index)
+    } else {
+        index
+    };
+    if idx < 0 || idx >= len {
+        None
+    } else {
+        Some(idx as usize)
+    }
+}
+
+fn parse_pop_count(args: &[RespValue]) -> std::result::Result<Option<usize>, RespValue> {
+    match args.get(1) {
+        None => Ok(None),
+        Some(arg) => match arg_int(arg) {
+            Some(n) if n >= 0 => Ok(Some(usize::try_from(n).unwrap_or(usize::MAX))),
+            _ => Err(RespValue::Error(
+                "ERR value is out of range, must be positive".to_string(),
+            )),
+        },
+    }
+}
+
+fn collect_values(args: &[RespValue]) -> Option<Vec<Vec<u8>>> {
+    args.iter().map(arg_bytes).collect()
 }
 
 // --- LPUSH ---
@@ -32,17 +85,18 @@ impl CommandHandler for LPushCommand {
                 "ERR wrong number of arguments for 'lpush' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
+        let values = match collect_values(&args[1..]) {
+            Some(v) => v,
+            None => return Ok(RespValue::Error("ERR invalid value".to_string())),
+        };
         let mut store = self.store.lists.write().await;
         let list = store.entry(key).or_default();
-        for arg in args.iter().skip(1) {
-            match extract_string(arg) {
-                Some(v) => list.insert(0, v),
-                None => return Ok(RespValue::Error("ERR invalid value".to_string())),
-            }
+        for value in values {
+            list.push_front(value);
         }
         Ok(RespValue::Integer(list.len() as i64))
     }
@@ -69,18 +123,17 @@ impl CommandHandler for RPushCommand {
                 "ERR wrong number of arguments for 'rpush' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
+        let values = match collect_values(&args[1..]) {
+            Some(v) => v,
+            None => return Ok(RespValue::Error("ERR invalid value".to_string())),
+        };
         let mut store = self.store.lists.write().await;
         let list = store.entry(key).or_default();
-        for arg in args.iter().skip(1) {
-            match extract_string(arg) {
-                Some(v) => list.push(v),
-                None => return Ok(RespValue::Error("ERR invalid value".to_string())),
-            }
-        }
+        list.extend(values);
         Ok(RespValue::Integer(list.len() as i64))
     }
 }
@@ -106,18 +159,13 @@ impl CommandHandler for LPopCommand {
                 "ERR wrong number of arguments for 'lpop' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let count: Option<usize> = if args.len() == 2 {
-            Some(
-                extract_string(&args[1])
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(1),
-            )
-        } else {
-            None
+        let count = match parse_pop_count(&args) {
+            Ok(c) => c,
+            Err(e) => return Ok(e),
         };
 
         let mut store = self.store.lists.write().await;
@@ -125,22 +173,17 @@ impl CommandHandler for LPopCommand {
             Some(list) if !list.is_empty() => {
                 if let Some(n) = count {
                     let n = n.min(list.len());
-                    let popped: Vec<RespValue> = (0..n)
-                        .map(|_| {
-                            let v = list.remove(0);
-                            RespValue::BulkString(Some(v.into_bytes()))
-                        })
-                        .collect();
+                    let popped: Vec<RespValue> = list.drain(..n).map(bulk).collect();
                     if list.is_empty() {
                         store.remove(&key);
                     }
                     Ok(RespValue::Array(Some(popped)))
                 } else {
-                    let value = list.remove(0);
+                    let value = list.pop_front().unwrap_or_default();
                     if list.is_empty() {
                         store.remove(&key);
                     }
-                    Ok(RespValue::BulkString(Some(value.into_bytes())))
+                    Ok(bulk(value))
                 }
             }
             _ => {
@@ -175,42 +218,30 @@ impl CommandHandler for RPopCommand {
                 "ERR wrong number of arguments for 'rpop' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let count: Option<usize> = if args.len() == 2 {
-            Some(
-                extract_string(&args[1])
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(1),
-            )
-        } else {
-            None
+        let count = match parse_pop_count(&args) {
+            Ok(c) => c,
+            Err(e) => return Ok(e),
         };
 
         let mut store = self.store.lists.write().await;
         match store.get_mut(&key) {
             Some(list) if !list.is_empty() => {
-                if let Some(n) = count {
+                let popped = if let Some(n) = count {
                     let n = n.min(list.len());
-                    let popped: Vec<RespValue> = (0..n)
-                        .map(|_| {
-                            let v = list.pop().unwrap();
-                            RespValue::BulkString(Some(v.into_bytes()))
-                        })
-                        .collect();
-                    if list.is_empty() {
-                        store.remove(&key);
-                    }
-                    Ok(RespValue::Array(Some(popped)))
+                    let start = list.len() - n;
+                    let items: Vec<RespValue> = list.drain(start..).rev().map(bulk).collect();
+                    RespValue::Array(Some(items))
                 } else {
-                    let value = list.pop().unwrap();
-                    if list.is_empty() {
-                        store.remove(&key);
-                    }
-                    Ok(RespValue::BulkString(Some(value.into_bytes())))
+                    list.pop_back().map_or(RespValue::BulkString(None), bulk)
+                };
+                if list.is_empty() {
+                    store.remove(&key);
                 }
+                Ok(popped)
             }
             _ => {
                 if count.is_some() {
@@ -244,39 +275,28 @@ impl CommandHandler for LRangeCommand {
                 "ERR wrong number of arguments for 'lrange' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let start: i64 = match extract_string(&args[1]).and_then(|s| s.parse().ok()) {
+        let start = match arg_int(&args[1]) {
             Some(v) => v,
             None => return Ok(RespValue::Error("ERR value is not an integer".to_string())),
         };
-        let stop: i64 = match extract_string(&args[2]).and_then(|s| s.parse().ok()) {
+        let stop = match arg_int(&args[2]) {
             Some(v) => v,
             None => return Ok(RespValue::Error("ERR value is not an integer".to_string())),
         };
         let store = self.store.lists.read().await;
         match store.get(&key) {
-            Some(list) => {
-                let len = list.len() as i64;
-                let mut s = if start < 0 { len + start } else { start };
-                let mut e = if stop < 0 { len + stop } else { stop };
-                if s < 0 {
-                    s = 0;
+            Some(list) => match resolve_range(start, stop, list.len()) {
+                Some((s, e)) => {
+                    let result: Vec<RespValue> =
+                        list.range(s..=e).map(|v| bulk(v.clone())).collect();
+                    Ok(RespValue::Array(Some(result)))
                 }
-                if e >= len {
-                    e = len - 1;
-                }
-                if s > e || s >= len {
-                    return Ok(RespValue::Array(Some(vec![])));
-                }
-                let result: Vec<RespValue> = list[(s as usize)..=(e as usize)]
-                    .iter()
-                    .map(|v| RespValue::BulkString(Some(v.as_bytes().to_vec())))
-                    .collect();
-                Ok(RespValue::Array(Some(result)))
-            }
+                None => Ok(RespValue::Array(Some(vec![]))),
+            },
             None => Ok(RespValue::Array(Some(vec![]))),
         }
     }
@@ -303,7 +323,7 @@ impl CommandHandler for LLenCommand {
                 "ERR wrong number of arguments for 'llen' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
@@ -336,11 +356,11 @@ impl CommandHandler for LIndexCommand {
                 "ERR wrong number of arguments for 'lindex' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let index: i64 = match extract_string(&args[1]).and_then(|s| s.parse().ok()) {
+        let index = match arg_int(&args[1]) {
             Some(v) => v,
             None => {
                 return Ok(RespValue::Error(
@@ -350,17 +370,10 @@ impl CommandHandler for LIndexCommand {
         };
         let store = self.store.lists.read().await;
         match store.get(&key) {
-            Some(list) => {
-                let len = list.len() as i64;
-                let idx = if index < 0 { len + index } else { index };
-                if idx < 0 || idx >= len {
-                    Ok(RespValue::BulkString(None))
-                } else {
-                    Ok(RespValue::BulkString(Some(
-                        list[idx as usize].as_bytes().to_vec(),
-                    )))
-                }
-            }
+            Some(list) => match resolve_index(index, list.len()) {
+                Some(idx) => Ok(bulk(list[idx].clone())),
+                None => Ok(RespValue::BulkString(None)),
+            },
             None => Ok(RespValue::BulkString(None)),
         }
     }
@@ -387,11 +400,11 @@ impl CommandHandler for LSetCommand {
                 "ERR wrong number of arguments for 'lset' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let index: i64 = match extract_string(&args[1]).and_then(|s| s.parse().ok()) {
+        let index = match arg_int(&args[1]) {
             Some(v) => v,
             None => {
                 return Ok(RespValue::Error(
@@ -399,22 +412,19 @@ impl CommandHandler for LSetCommand {
                 ))
             }
         };
-        let value = match extract_string(&args[2]) {
+        let value = match arg_bytes(&args[2]) {
             Some(v) => v,
             None => return Ok(RespValue::Error("ERR invalid value".to_string())),
         };
         let mut store = self.store.lists.write().await;
         match store.get_mut(&key) {
-            Some(list) => {
-                let len = list.len() as i64;
-                let idx = if index < 0 { len + index } else { index };
-                if idx < 0 || idx >= len {
-                    Ok(RespValue::Error("ERR index out of range".to_string()))
-                } else {
-                    list[idx as usize] = value;
+            Some(list) => match resolve_index(index, list.len()) {
+                Some(idx) => {
+                    list[idx] = value;
                     Ok(RespValue::SimpleString("OK".to_string()))
                 }
-            }
+                None => Ok(RespValue::Error("ERR index out of range".to_string())),
+            },
             None => Ok(RespValue::Error("ERR no such key".to_string())),
         }
     }
@@ -441,33 +451,28 @@ impl CommandHandler for LTrimCommand {
                 "ERR wrong number of arguments for 'ltrim' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let start: i64 = match extract_string(&args[1]).and_then(|s| s.parse().ok()) {
+        let start = match arg_int(&args[1]) {
             Some(v) => v,
             None => return Ok(RespValue::Error("ERR value is not an integer".to_string())),
         };
-        let stop: i64 = match extract_string(&args[2]).and_then(|s| s.parse().ok()) {
+        let stop = match arg_int(&args[2]) {
             Some(v) => v,
             None => return Ok(RespValue::Error("ERR value is not an integer".to_string())),
         };
         let mut store = self.store.lists.write().await;
         if let Some(list) = store.get_mut(&key) {
-            let len = list.len() as i64;
-            let mut s = if start < 0 { len + start } else { start };
-            let mut e = if stop < 0 { len + stop } else { stop };
-            if s < 0 {
-                s = 0;
-            }
-            if e >= len {
-                e = len - 1;
-            }
-            if s > e || s >= len {
-                store.remove(&key);
-            } else {
-                *list = list[(s as usize)..=(e as usize)].to_vec();
+            match resolve_range(start, stop, list.len()) {
+                Some((s, e)) => {
+                    list.truncate(e + 1);
+                    list.drain(..s);
+                }
+                None => {
+                    store.remove(&key);
+                }
             }
         }
         Ok(RespValue::SimpleString("OK".to_string()))
@@ -495,19 +500,20 @@ impl CommandHandler for LInsertCommand {
                 "ERR wrong number of arguments for 'linsert' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let position = match extract_string(&args[1]) {
-            Some(p) => p.to_uppercase(),
-            None => return Ok(RespValue::Error("ERR syntax error".to_string())),
+        let after = match arg_str(&args[1]).map(|p| p.to_uppercase()).as_deref() {
+            Some("BEFORE") => false,
+            Some("AFTER") => true,
+            _ => return Ok(RespValue::Error("ERR syntax error".to_string())),
         };
-        let pivot = match extract_string(&args[2]) {
+        let pivot = match arg_bytes(&args[2]) {
             Some(v) => v,
             None => return Ok(RespValue::Error("ERR invalid pivot".to_string())),
         };
-        let element = match extract_string(&args[3]) {
+        let element = match arg_bytes(&args[3]) {
             Some(v) => v,
             None => return Ok(RespValue::Error("ERR invalid element".to_string())),
         };
@@ -516,11 +522,7 @@ impl CommandHandler for LInsertCommand {
         match store.get_mut(&key) {
             Some(list) => {
                 if let Some(pos) = list.iter().position(|v| v == &pivot) {
-                    match position.as_str() {
-                        "BEFORE" => list.insert(pos, element),
-                        "AFTER" => list.insert(pos + 1, element),
-                        _ => return Ok(RespValue::Error("ERR syntax error".to_string())),
-                    }
+                    list.insert(if after { pos + 1 } else { pos }, element);
                     Ok(RespValue::Integer(list.len() as i64))
                 } else {
                     Ok(RespValue::Integer(-1))
@@ -552,11 +554,11 @@ impl CommandHandler for LRemCommand {
                 "ERR wrong number of arguments for 'lrem' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let count: i64 = match extract_string(&args[1]).and_then(|s| s.parse().ok()) {
+        let count = match arg_int(&args[1]) {
             Some(v) => v,
             None => {
                 return Ok(RespValue::Error(
@@ -564,7 +566,7 @@ impl CommandHandler for LRemCommand {
                 ))
             }
         };
-        let element = match extract_string(&args[2]) {
+        let element = match arg_bytes(&args[2]) {
             Some(v) => v,
             None => return Ok(RespValue::Error("ERR invalid element".to_string())),
         };
@@ -572,41 +574,31 @@ impl CommandHandler for LRemCommand {
         let mut store = self.store.lists.write().await;
         match store.get_mut(&key) {
             Some(list) => {
-                let mut removed = 0i64;
-                if count > 0 {
-                    let mut i = 0;
-                    while i < list.len() && removed < count {
-                        if list[i] == element {
-                            list.remove(i);
-                            removed += 1;
-                        } else {
-                            i += 1;
-                        }
-                    }
-                } else if count < 0 {
-                    let target = -count;
-                    let mut i = list.len();
-                    while i > 0 && removed < target {
-                        i -= 1;
-                        if list[i] == element {
-                            list.remove(i);
-                            removed += 1;
-                        }
-                    }
+                let limit = if count == 0 {
+                    u64::MAX
                 } else {
-                    list.retain(|v| {
-                        if v == &element {
-                            removed += 1;
-                            false
-                        } else {
-                            true
-                        }
-                    });
+                    count.unsigned_abs()
+                };
+                let mut removed = 0u64;
+                let mut keep = |v: &Vec<u8>| {
+                    if removed < limit && *v == element {
+                        removed += 1;
+                        false
+                    } else {
+                        true
+                    }
+                };
+                if count >= 0 {
+                    list.retain(&mut keep);
+                } else {
+                    let mut kept: Vec<Vec<u8>> = list.drain(..).rev().filter(&mut keep).collect();
+                    kept.reverse();
+                    *list = kept.into();
                 }
                 if list.is_empty() {
                     store.remove(&key);
                 }
-                Ok(RespValue::Integer(removed))
+                Ok(RespValue::Integer(removed as i64))
             }
             None => Ok(RespValue::Integer(0)),
         }
@@ -634,11 +626,11 @@ impl CommandHandler for LPosCommand {
                 "ERR wrong number of arguments for 'lpos' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let element = match extract_string(&args[1]) {
+        let element = match arg_bytes(&args[1]) {
             Some(v) => v,
             None => return Ok(RespValue::Error("ERR invalid element".to_string())),
         };
@@ -647,33 +639,53 @@ impl CommandHandler for LPosCommand {
         let mut maxlen: usize = 0;
         let mut i = 2;
         while i < args.len() {
-            let flag = match extract_string(&args[i]) {
-                Some(f) => f.to_uppercase(),
+            let flag = match arg_str(&args[i]).map(|f| f.to_uppercase()) {
+                Some(f) if matches!(f.as_str(), "RANK" | "COUNT" | "MAXLEN") => f,
+                _ => return Ok(RespValue::Error("ERR syntax error".to_string())),
+            };
+            let value = match args.get(i + 1) {
+                Some(v) => arg_int(v),
+                None => return Ok(RespValue::Error("ERR syntax error".to_string())),
+            };
+            let value = match value {
+                Some(v) => v,
                 None => {
-                    i += 1;
-                    continue;
+                    return Ok(RespValue::Error(
+                        "ERR value is not an integer or out of range".to_string(),
+                    ))
                 }
             };
             match flag.as_str() {
                 "RANK" => {
-                    i += 1;
-                    rank = extract_string(&args[i])
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(1);
+                    if value == 0 {
+                        return Ok(RespValue::Error(
+                            "ERR RANK can't be zero: use 1 to start from the first match, 2 from the second ... or use negative to start from the end of the list".to_string(),
+                        ));
+                    }
+                    if value == i64::MIN {
+                        return Ok(RespValue::Error(format!(
+                            "ERR value is out of range, must be between {} and {}",
+                            -i64::MAX,
+                            i64::MAX
+                        )));
+                    }
+                    rank = value;
                 }
                 "COUNT" => {
-                    i += 1;
-                    count = extract_string(&args[i]).and_then(|s| s.parse().ok());
+                    if value < 0 {
+                        return Ok(RespValue::Error("ERR COUNT can't be negative".to_string()));
+                    }
+                    count = Some(usize::try_from(value).unwrap_or(usize::MAX));
                 }
                 "MAXLEN" => {
-                    i += 1;
-                    maxlen = extract_string(&args[i])
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(0);
+                    if value < 0 {
+                        return Ok(RespValue::Error("ERR MAXLEN can't be negative".to_string()));
+                    }
+                    maxlen = usize::try_from(value).unwrap_or(usize::MAX);
                 }
-                _ => {}
+                _ => unreachable!(),
             }
-            i += 1;
+            i += 2;
         }
 
         let store = self.store.lists.read().await;
@@ -681,45 +693,33 @@ impl CommandHandler for LPosCommand {
             Some(list) => {
                 let len = list.len();
                 let scan_len = if maxlen > 0 { maxlen.min(len) } else { len };
-                let mut positions = Vec::new();
-                if rank > 0 {
-                    let mut skip = (rank - 1) as usize;
-                    for (idx, item) in list.iter().enumerate().take(scan_len) {
-                        if *item == element {
-                            if skip > 0 {
-                                skip -= 1;
-                            } else {
-                                positions.push(idx as i64);
-                                if let Some(c) = count {
-                                    if c > 0 && positions.len() >= c {
-                                        break;
-                                    }
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-                    }
+                let limit = match count {
+                    Some(0) => usize::MAX,
+                    Some(c) => c,
+                    None => 1,
+                };
+                let skip = usize::try_from(rank.unsigned_abs() - 1).unwrap_or(usize::MAX);
+                let matches = |&(_, item): &(usize, &Vec<u8>)| *item == element;
+                let positions: Vec<i64> = if rank > 0 {
+                    list.iter()
+                        .enumerate()
+                        .take(scan_len)
+                        .filter(matches)
+                        .skip(skip)
+                        .take(limit)
+                        .map(|(idx, _)| idx as i64)
+                        .collect()
                 } else {
-                    let mut skip = ((-rank) - 1) as usize;
-                    let start = len.saturating_sub(scan_len);
-                    for idx in (start..len).rev() {
-                        if list[idx] == element {
-                            if skip > 0 {
-                                skip -= 1;
-                            } else {
-                                positions.push(idx as i64);
-                                if let Some(c) = count {
-                                    if c > 0 && positions.len() >= c {
-                                        break;
-                                    }
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
+                    list.iter()
+                        .enumerate()
+                        .rev()
+                        .take(scan_len)
+                        .filter(matches)
+                        .skip(skip)
+                        .take(limit)
+                        .map(|(idx, _)| idx as i64)
+                        .collect()
+                };
 
                 if count.is_some() {
                     Ok(RespValue::Array(Some(
@@ -763,18 +763,19 @@ impl CommandHandler for LPushXCommand {
                 "ERR wrong number of arguments for 'lpushx' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
+        };
+        let values = match collect_values(&args[1..]) {
+            Some(v) => v,
+            None => return Ok(RespValue::Error("ERR invalid value".to_string())),
         };
         let mut store = self.store.lists.write().await;
         match store.get_mut(&key) {
             Some(list) => {
-                for arg in args.iter().skip(1) {
-                    match extract_string(arg) {
-                        Some(v) => list.insert(0, v),
-                        None => return Ok(RespValue::Error("ERR invalid value".to_string())),
-                    }
+                for value in values {
+                    list.push_front(value);
                 }
                 Ok(RespValue::Integer(list.len() as i64))
             }
@@ -804,19 +805,18 @@ impl CommandHandler for RPushXCommand {
                 "ERR wrong number of arguments for 'rpushx' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
+        };
+        let values = match collect_values(&args[1..]) {
+            Some(v) => v,
+            None => return Ok(RespValue::Error("ERR invalid value".to_string())),
         };
         let mut store = self.store.lists.write().await;
         match store.get_mut(&key) {
             Some(list) => {
-                for arg in args.iter().skip(1) {
-                    match extract_string(arg) {
-                        Some(v) => list.push(v),
-                        None => return Ok(RespValue::Error("ERR invalid value".to_string())),
-                    }
-                }
+                list.extend(values);
                 Ok(RespValue::Integer(list.len() as i64))
             }
             None => Ok(RespValue::Integer(0)),
@@ -837,6 +837,14 @@ impl LMoveCommand {
     }
 }
 
+fn parse_side(val: &RespValue) -> Option<bool> {
+    match arg_str(val)?.to_uppercase().as_str() {
+        "LEFT" => Some(true),
+        "RIGHT" => Some(false),
+        _ => None,
+    }
+}
+
 #[async_trait]
 impl CommandHandler for LMoveCommand {
     async fn execute(&self, args: Vec<RespValue>) -> Result<RespValue> {
@@ -845,21 +853,17 @@ impl CommandHandler for LMoveCommand {
                 "ERR wrong number of arguments for 'lmove' command".to_string(),
             ));
         }
-        let source = match extract_string(&args[0]) {
+        let source = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let dest = match extract_string(&args[1]) {
+        let dest = match arg_bytes(&args[1]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let wherefrom = match extract_string(&args[2]) {
-            Some(d) => d.to_uppercase(),
-            None => return Ok(RespValue::Error("ERR syntax error".to_string())),
-        };
-        let whereto = match extract_string(&args[3]) {
-            Some(d) => d.to_uppercase(),
-            None => return Ok(RespValue::Error("ERR syntax error".to_string())),
+        let (from_left, to_left) = match (parse_side(&args[2]), parse_side(&args[3])) {
+            (Some(f), Some(t)) => (f, t),
+            _ => return Ok(RespValue::Error("ERR syntax error".to_string())),
         };
 
         let mut store = self.store.lists.write().await;
@@ -868,24 +872,27 @@ impl CommandHandler for LMoveCommand {
             _ => return Ok(RespValue::BulkString(None)),
         };
 
-        let element = match wherefrom.as_str() {
-            "LEFT" => src_list.remove(0),
-            "RIGHT" => src_list.pop().unwrap(),
-            _ => return Ok(RespValue::Error("ERR syntax error".to_string())),
+        let popped = if from_left {
+            src_list.pop_front()
+        } else {
+            src_list.pop_back()
+        };
+        let Some(element) = popped else {
+            return Ok(RespValue::BulkString(None));
         };
 
-        if src_list.is_empty() && source != dest {
+        if src_list.is_empty() {
             store.remove(&source);
         }
 
         let dest_list = store.entry(dest).or_default();
-        match whereto.as_str() {
-            "LEFT" => dest_list.insert(0, element.clone()),
-            "RIGHT" => dest_list.push(element.clone()),
-            _ => return Ok(RespValue::Error("ERR syntax error".to_string())),
+        if to_left {
+            dest_list.push_front(element.clone());
+        } else {
+            dest_list.push_back(element.clone());
         }
 
-        Ok(RespValue::BulkString(Some(element.into_bytes())))
+        Ok(bulk(element))
     }
 }
 
@@ -1489,5 +1496,378 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res, RespValue::BulkString(None));
+    }
+
+    fn raw(b: &[u8]) -> RespValue {
+        RespValue::BulkString(Some(b.to_vec()))
+    }
+
+    #[tokio::test]
+    async fn test_binary_safe_elements() {
+        let store = DataStore::new();
+        let rpush = RPushCommand::new(store.clone());
+        let lpop = LPopCommand::new(store.clone());
+        let lrange = LRangeCommand::new(store.clone());
+        let lpos = LPosCommand::new(store.clone());
+        let lrem = LRemCommand::new(store.clone());
+
+        rpush
+            .execute(vec![
+                raw(b"k\xff"),
+                raw(b"\xff\xfe"),
+                raw(b"\x00a"),
+                raw(b"\xfe\xff"),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(
+            store.lists.read().await.get(&b"k\xff".to_vec()).unwrap()[0],
+            b"\xff\xfe".to_vec()
+        );
+
+        let res = lrange
+            .execute(vec![raw(b"k\xff"), bulk("0"), bulk("-1")])
+            .await
+            .unwrap();
+        assert_eq!(
+            res,
+            RespValue::Array(Some(vec![
+                raw(b"\xff\xfe"),
+                raw(b"\x00a"),
+                raw(b"\xfe\xff")
+            ]))
+        );
+
+        // Invalid UTF-8 sequences must not collapse into the same value
+        let res = lpos
+            .execute(vec![raw(b"k\xff"), raw(b"\xfe\xff")])
+            .await
+            .unwrap();
+        assert_eq!(res, RespValue::Integer(2));
+        let res = lrem
+            .execute(vec![raw(b"k\xff"), bulk("0"), raw(b"\xfe\xff")])
+            .await
+            .unwrap();
+        assert_eq!(res, RespValue::Integer(1));
+
+        let res = lpop.execute(vec![raw(b"k\xff")]).await.unwrap();
+        assert_eq!(res, raw(b"\xff\xfe"));
+    }
+
+    #[tokio::test]
+    async fn test_extreme_indices_do_not_panic() {
+        let store = DataStore::new();
+        let rpush = RPushCommand::new(store.clone());
+        let lrange = LRangeCommand::new(store.clone());
+        let lindex = LIndexCommand::new(store.clone());
+        let lset = LSetCommand::new(store.clone());
+        let ltrim = LTrimCommand::new(store.clone());
+        let min = i64::MIN.to_string();
+        let max = i64::MAX.to_string();
+
+        rpush
+            .execute(vec![bulk("k"), bulk("a"), bulk("b"), bulk("c")])
+            .await
+            .unwrap();
+
+        let res = lrange
+            .execute(vec![bulk("k"), bulk(&min), bulk(&max)])
+            .await
+            .unwrap();
+        assert_eq!(
+            res,
+            RespValue::Array(Some(vec![bulk("a"), bulk("b"), bulk("c")]))
+        );
+        let res = lrange
+            .execute(vec![bulk("k"), bulk(&max), bulk(&min)])
+            .await
+            .unwrap();
+        assert_eq!(res, RespValue::Array(Some(vec![])));
+
+        for idx in [&min, &max] {
+            let res = lindex.execute(vec![bulk("k"), bulk(idx)]).await.unwrap();
+            assert_eq!(res, RespValue::BulkString(None));
+            let res = lset
+                .execute(vec![bulk("k"), bulk(idx), bulk("x")])
+                .await
+                .unwrap();
+            assert!(matches!(res, RespValue::Error(_)));
+        }
+
+        let res = ltrim
+            .execute(vec![bulk("k"), bulk(&min), bulk(&max)])
+            .await
+            .unwrap();
+        assert_eq!(res, RespValue::SimpleString("OK".to_string()));
+        assert_eq!(
+            store.lists.read().await.get(&b"k".to_vec()).unwrap().len(),
+            3
+        );
+
+        let res = ltrim
+            .execute(vec![bulk("k"), bulk(&max), bulk(&max)])
+            .await
+            .unwrap();
+        assert_eq!(res, RespValue::SimpleString("OK".to_string()));
+        assert!(store.lists.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_pop_count_extremes() {
+        let store = DataStore::new();
+        let rpush = RPushCommand::new(store.clone());
+        let lpop = LPopCommand::new(store.clone());
+        let rpop = RPopCommand::new(store.clone());
+
+        rpush
+            .execute(vec![bulk("k"), bulk("a"), bulk("b"), bulk("c")])
+            .await
+            .unwrap();
+
+        for count in ["-1", "abc", &i64::MIN.to_string()] {
+            let res = lpop.execute(vec![bulk("k"), bulk(count)]).await.unwrap();
+            assert!(matches!(res, RespValue::Error(_)));
+            let res = rpop.execute(vec![bulk("k"), bulk(count)]).await.unwrap();
+            assert!(matches!(res, RespValue::Error(_)));
+        }
+
+        let res = lpop.execute(vec![bulk("k"), bulk("0")]).await.unwrap();
+        assert_eq!(res, RespValue::Array(Some(vec![])));
+
+        let res = rpop
+            .execute(vec![bulk("k"), bulk(&i64::MAX.to_string())])
+            .await
+            .unwrap();
+        assert_eq!(
+            res,
+            RespValue::Array(Some(vec![bulk("c"), bulk("b"), bulk("a")]))
+        );
+        assert!(store.lists.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_lrem_extreme_counts() {
+        let store = DataStore::new();
+        let rpush = RPushCommand::new(store.clone());
+        let lrem = LRemCommand::new(store.clone());
+        let lrange = LRangeCommand::new(store.clone());
+
+        rpush
+            .execute(vec![bulk("k"), bulk("a"), bulk("b"), bulk("a"), bulk("a")])
+            .await
+            .unwrap();
+
+        // Negative count removes from the tail
+        let res = lrem
+            .execute(vec![bulk("k"), bulk("-2"), bulk("a")])
+            .await
+            .unwrap();
+        assert_eq!(res, RespValue::Integer(2));
+        let res = lrange
+            .execute(vec![bulk("k"), bulk("0"), bulk("-1")])
+            .await
+            .unwrap();
+        assert_eq!(res, RespValue::Array(Some(vec![bulk("a"), bulk("b")])));
+
+        let res = lrem
+            .execute(vec![bulk("k"), bulk(&i64::MIN.to_string()), bulk("a")])
+            .await
+            .unwrap();
+        assert_eq!(res, RespValue::Integer(1));
+        let res = lrem
+            .execute(vec![bulk("k"), bulk(&i64::MAX.to_string()), bulk("b")])
+            .await
+            .unwrap();
+        assert_eq!(res, RespValue::Integer(1));
+        assert!(store.lists.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_lpos_options() {
+        let store = DataStore::new();
+        let rpush = RPushCommand::new(store.clone());
+        let lpos = LPosCommand::new(store.clone());
+
+        // list = [a, b, a, b, a]
+        rpush
+            .execute(vec![
+                bulk("k"),
+                bulk("a"),
+                bulk("b"),
+                bulk("a"),
+                bulk("b"),
+                bulk("a"),
+            ])
+            .await
+            .unwrap();
+
+        let res = lpos
+            .execute(vec![bulk("k"), bulk("a"), bulk("RANK"), bulk("-1")])
+            .await
+            .unwrap();
+        assert_eq!(res, RespValue::Integer(4));
+
+        let res = lpos
+            .execute(vec![
+                bulk("k"),
+                bulk("a"),
+                bulk("RANK"),
+                bulk("-2"),
+                bulk("COUNT"),
+                bulk("0"),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(
+            res,
+            RespValue::Array(Some(vec![RespValue::Integer(2), RespValue::Integer(0)]))
+        );
+
+        let res = lpos
+            .execute(vec![
+                bulk("k"),
+                bulk("a"),
+                bulk("COUNT"),
+                bulk("0"),
+                bulk("MAXLEN"),
+                bulk("3"),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(
+            res,
+            RespValue::Array(Some(vec![RespValue::Integer(0), RespValue::Integer(2)]))
+        );
+
+        let max = i64::MAX.to_string();
+        let min_plus_one = (i64::MIN + 1).to_string();
+        for rank in [max.as_str(), min_plus_one.as_str()] {
+            let res = lpos
+                .execute(vec![
+                    bulk("k"),
+                    bulk("a"),
+                    bulk("RANK"),
+                    bulk(rank),
+                    bulk("COUNT"),
+                    bulk(&max),
+                    bulk("MAXLEN"),
+                    bulk(&max),
+                ])
+                .await
+                .unwrap();
+            assert_eq!(res, RespValue::Array(Some(vec![])));
+        }
+
+        let invalid: [&[&str]; 7] = [
+            &["RANK", "0"],
+            &["RANK", "-9223372036854775808"],
+            &["COUNT", "-1"],
+            &["MAXLEN", "-1"],
+            &["RANK"],
+            &["RANK", "x"],
+            &["FOO", "1"],
+        ];
+        for opts in invalid {
+            let mut args = vec![bulk("k"), bulk("a")];
+            args.extend(opts.iter().map(|o| bulk(o)));
+            let res = lpos.execute(args).await.unwrap();
+            assert!(matches!(res, RespValue::Error(_)), "{:?}", opts);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_lmove_removes_empty_source() {
+        let store = DataStore::new();
+        let rpush = RPushCommand::new(store.clone());
+        let lmove = LMoveCommand::new(store.clone());
+
+        rpush.execute(vec![bulk("src"), bulk("a")]).await.unwrap();
+
+        // Invalid direction must not pop anything
+        let res = lmove
+            .execute(vec![bulk("src"), bulk("dst"), bulk("LEFT"), bulk("UP")])
+            .await
+            .unwrap();
+        assert!(matches!(res, RespValue::Error(_)));
+        assert_eq!(
+            store
+                .lists
+                .read()
+                .await
+                .get(&b"src".to_vec())
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let res = lmove
+            .execute(vec![bulk("src"), bulk("dst"), bulk("LEFT"), bulk("LEFT")])
+            .await
+            .unwrap();
+        assert_eq!(res, bulk("a"));
+        let lists = store.lists.read().await;
+        assert!(!lists.contains_key(&b"src".to_vec()));
+        assert_eq!(lists.get(&b"dst".to_vec()).unwrap(), &vec![b"a".to_vec()]);
+        drop(lists);
+
+        // Rotating a single-element list onto itself keeps it
+        let res = lmove
+            .execute(vec![bulk("dst"), bulk("dst"), bulk("RIGHT"), bulk("LEFT")])
+            .await
+            .unwrap();
+        assert_eq!(res, bulk("a"));
+        assert_eq!(
+            store
+                .lists
+                .read()
+                .await
+                .get(&b"dst".to_vec())
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn test_push_invalid_value_creates_nothing() {
+        let store = DataStore::new();
+        let lpush = LPushCommand::new(store.clone());
+
+        let res = lpush
+            .execute(vec![bulk("k"), RespValue::BulkString(None)])
+            .await
+            .unwrap();
+        assert!(matches!(res, RespValue::Error(_)));
+        assert!(store.lists.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_large_list_both_ends() {
+        let store = DataStore::new();
+        let lpush = LPushCommand::new(store.clone());
+        let rpush = RPushCommand::new(store.clone());
+        let lpop = LPopCommand::new(store.clone());
+        let rpop = RPopCommand::new(store.clone());
+        for i in 0..20_000 {
+            let v = i.to_string();
+            lpush.execute(vec![bulk("big"), bulk(&v)]).await.unwrap();
+            rpush.execute(vec![bulk("big"), bulk(&v)]).await.unwrap();
+        }
+        assert_eq!(
+            store
+                .lists
+                .read()
+                .await
+                .get(b"big".as_slice())
+                .unwrap()
+                .len(),
+            40_000
+        );
+        for i in (0..20_000).rev() {
+            let v = i.to_string();
+            assert_eq!(lpop.execute(vec![bulk("big")]).await.unwrap(), bulk(&v));
+            assert_eq!(rpop.execute(vec![bulk("big")]).await.unwrap(), bulk(&v));
+        }
+        assert!(store.lists.read().await.is_empty());
     }
 }

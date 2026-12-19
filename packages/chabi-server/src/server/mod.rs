@@ -7,17 +7,33 @@ use std::time::Duration;
 mod http;
 mod redis;
 
+pub struct ServerConfig {
+    pub redis_port: u16,
+    pub http_port: u16,
+    pub snapshot_path: Option<String>,
+    pub snapshot_interval_secs: u64,
+    pub bind_host: [u8; 4],
+    pub requirepass: Option<String>,
+    pub http_snapshot_token: Option<String>,
+}
+
 pub async fn run_server(
-    redis_port: u16,
-    http_port: u16,
-    snapshot_path: Option<String>,
-    snapshot_interval_secs: u64,
-    bind_host: [u8; 4],
+    config: ServerConfig,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let ServerConfig {
+        redis_port,
+        http_port,
+        snapshot_path,
+        snapshot_interval_secs,
+        bind_host,
+        requirepass,
+        http_snapshot_token,
+    } = config;
     let redis_addr = SocketAddr::from((bind_host, redis_port));
     let http_addr = SocketAddr::from((bind_host, http_port));
 
-    let redis_server = Arc::new(RedisServer::new());
+    let redis_server = Arc::new(RedisServer::new().with_requirepass(requirepass));
+    redis_server.start_expiry_task();
 
     if let Some(ref dir) = snapshot_path {
         // Initialize directory config
@@ -30,7 +46,8 @@ pub async fn run_server(
         redis_server.start_snapshot_task(dir.clone(), interval);
     }
 
-    let http_server = HttpServer::new(Arc::clone(&redis_server));
+    let http_server =
+        HttpServer::new(Arc::clone(&redis_server)).with_snapshot_token(http_snapshot_token);
 
     tracing::info!(
         "Starting Redis server on port {} and HTTP server on port {}",

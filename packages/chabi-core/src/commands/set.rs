@@ -1,41 +1,16 @@
-use crate::commands::CommandHandler;
+use crate::commands::{arg_bytes, arg_str, bulk, glob_match, parse_i64, CommandHandler};
 use crate::resp::RespValue;
 use crate::storage::DataStore;
 use crate::Result;
 use async_trait::async_trait;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-fn extract_string(val: &RespValue) -> Option<String> {
-    match val {
-        RespValue::BulkString(Some(bytes)) => Some(String::from_utf8_lossy(bytes).to_string()),
-        _ => None,
-    }
+fn count_to_usize(n: u64) -> usize {
+    usize::try_from(n).unwrap_or(usize::MAX)
 }
 
-fn glob_match(pattern: &str, text: &str) -> bool {
-    let pat: Vec<char> = pattern.chars().collect();
-    let txt: Vec<char> = text.chars().collect();
-    let (plen, tlen) = (pat.len(), txt.len());
-    let mut dp = vec![vec![false; tlen + 1]; plen + 1];
-    dp[0][0] = true;
-
-    for i in 1..=plen {
-        if pat[i - 1] == '*' {
-            dp[i][0] = dp[i - 1][0];
-        }
-    }
-
-    for i in 1..=plen {
-        for j in 1..=tlen {
-            if pat[i - 1] == '*' {
-                dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
-            } else if pat[i - 1] == '?' || pat[i - 1] == txt[j - 1] {
-                dp[i][j] = dp[i - 1][j - 1];
-            }
-        }
-    }
-
-    dp[plen][tlen]
+fn bulk_members<I: IntoIterator<Item = Vec<u8>>>(members: I) -> RespValue {
+    RespValue::Array(Some(members.into_iter().map(bulk).collect()))
 }
 
 // ─── SADD ───────────────────────────────────────────────────────────────────
@@ -60,23 +35,25 @@ impl CommandHandler for SAddCommand {
             ));
         }
 
-        let key = match &args[0] {
-            RespValue::BulkString(Some(bytes)) => String::from_utf8_lossy(bytes).to_string(),
-            _ => return Ok(RespValue::Error("ERR invalid key".to_string())),
+        let key = match arg_bytes(&args[0]) {
+            Some(k) => k,
+            None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
 
-        let mut store = self.store.sets.write().await;
-        let set = store.entry(key).or_insert_with(HashSet::new);
-        let mut added = 0;
-
+        let mut members = Vec::with_capacity(args.len() - 1);
         for arg in args.iter().skip(1) {
-            match arg {
-                RespValue::BulkString(Some(bytes)) => {
-                    if set.insert(String::from_utf8_lossy(bytes).to_string()) {
-                        added += 1;
-                    }
-                }
-                _ => return Ok(RespValue::Error("ERR invalid member".to_string())),
+            match arg_bytes(arg) {
+                Some(m) => members.push(m),
+                None => return Ok(RespValue::Error("ERR invalid member".to_string())),
+            }
+        }
+
+        let mut store = self.store.sets.write().await;
+        let set = store.entry(key).or_default();
+        let mut added = 0;
+        for member in members {
+            if set.insert(member) {
+                added += 1;
             }
         }
 
@@ -106,21 +83,15 @@ impl CommandHandler for SMembersCommand {
             ));
         }
 
-        let key = match &args[0] {
-            RespValue::BulkString(Some(bytes)) => String::from_utf8_lossy(bytes).to_string(),
-            _ => return Ok(RespValue::Error("ERR invalid key".to_string())),
+        let key = match arg_bytes(&args[0]) {
+            Some(k) => k,
+            None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
 
         let store = self.store.sets.read().await;
 
         match store.get(&key) {
-            Some(set) => {
-                let members: Vec<RespValue> = set
-                    .iter()
-                    .map(|s| RespValue::BulkString(Some(s.as_bytes().to_vec())))
-                    .collect();
-                Ok(RespValue::Array(Some(members)))
-            }
+            Some(set) => Ok(bulk_members(set.iter().cloned())),
             None => Ok(RespValue::Array(Some(vec![]))),
         }
     }
@@ -148,14 +119,14 @@ impl CommandHandler for SIsMemberCommand {
             ));
         }
 
-        let key = match &args[0] {
-            RespValue::BulkString(Some(bytes)) => String::from_utf8_lossy(bytes).to_string(),
-            _ => return Ok(RespValue::Error("ERR invalid key".to_string())),
+        let key = match arg_bytes(&args[0]) {
+            Some(k) => k,
+            None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
 
-        let member = match &args[1] {
-            RespValue::BulkString(Some(bytes)) => String::from_utf8_lossy(bytes).to_string(),
-            _ => return Ok(RespValue::Error("ERR invalid member".to_string())),
+        let member = match arg_bytes(&args[1]) {
+            Some(m) => m,
+            None => return Ok(RespValue::Error("ERR invalid member".to_string())),
         };
 
         let store = self.store.sets.read().await;
@@ -193,9 +164,9 @@ impl CommandHandler for SCardCommand {
             ));
         }
 
-        let key = match &args[0] {
-            RespValue::BulkString(Some(bytes)) => String::from_utf8_lossy(bytes).to_string(),
-            _ => return Ok(RespValue::Error("ERR invalid key".to_string())),
+        let key = match arg_bytes(&args[0]) {
+            Some(k) => k,
+            None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
 
         let store = self.store.sets.read().await;
@@ -229,24 +200,27 @@ impl CommandHandler for SRemCommand {
             ));
         }
 
-        let key = match &args[0] {
-            RespValue::BulkString(Some(bytes)) => String::from_utf8_lossy(bytes).to_string(),
-            _ => return Ok(RespValue::Error("ERR invalid key".to_string())),
+        let key = match arg_bytes(&args[0]) {
+            Some(k) => k,
+            None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
+
+        let mut members = Vec::with_capacity(args.len() - 1);
+        for arg in args.iter().skip(1) {
+            match arg_bytes(arg) {
+                Some(m) => members.push(m),
+                None => return Ok(RespValue::Error("ERR invalid member".to_string())),
+            }
+        }
 
         let mut store = self.store.sets.write().await;
 
         match store.get_mut(&key) {
             Some(set) => {
                 let mut removed = 0;
-                for arg in args.iter().skip(1) {
-                    match arg {
-                        RespValue::BulkString(Some(bytes)) => {
-                            if set.remove(&String::from_utf8_lossy(bytes).to_string()) {
-                                removed += 1;
-                            }
-                        }
-                        _ => return Ok(RespValue::Error("ERR invalid member".to_string())),
+                for member in &members {
+                    if set.remove(member) {
+                        removed += 1;
                     }
                 }
                 if set.is_empty() {
@@ -281,22 +255,22 @@ impl CommandHandler for SPopCommand {
             ));
         }
 
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
 
         let count = if args.len() == 2 {
-            match extract_string(&args[1]) {
-                Some(s) => match s.parse::<i64>() {
-                    Ok(n) if n >= 0 => Some(n as usize),
+            match &args[1] {
+                RespValue::BulkString(Some(bytes)) => match parse_i64(bytes) {
+                    Some(n) if n >= 0 => Some(count_to_usize(n.unsigned_abs())),
                     _ => {
                         return Ok(RespValue::Error(
                             "ERR value is not an integer or out of range".to_string(),
                         ))
                     }
                 },
-                None => return Ok(RespValue::Error("ERR invalid count".to_string())),
+                _ => return Ok(RespValue::Error("ERR invalid count".to_string())),
             }
         } else {
             None
@@ -305,8 +279,8 @@ impl CommandHandler for SPopCommand {
         let mut store = self.store.sets.write().await;
 
         let set = match store.get_mut(&key) {
-            Some(s) => s,
-            None => {
+            Some(s) if !s.is_empty() => s,
+            _ => {
                 return if count.is_some() {
                     Ok(RespValue::Array(Some(vec![])))
                 } else {
@@ -315,44 +289,35 @@ impl CommandHandler for SPopCommand {
             }
         };
 
-        if set.is_empty() {
-            return if count.is_some() {
-                Ok(RespValue::Array(Some(vec![])))
-            } else {
-                Ok(RespValue::BulkString(None))
-            };
-        }
-
         use rand::seq::SliceRandom;
         let mut rng = rand::thread_rng();
 
-        match count {
+        let popped: Vec<Vec<u8>> = match count {
             Some(n) => {
-                let mut members: Vec<String> = set.iter().cloned().collect();
+                let mut members: Vec<Vec<u8>> = set.iter().cloned().collect();
                 members.shuffle(&mut rng);
-                let to_pop = n.min(members.len());
-                let popped: Vec<String> = members[..to_pop].to_vec();
-                for m in &popped {
-                    set.remove(m);
-                }
-                if set.is_empty() {
-                    store.remove(&key);
-                }
-                let result: Vec<RespValue> = popped
-                    .into_iter()
-                    .map(|s| RespValue::BulkString(Some(s.into_bytes())))
-                    .collect();
-                Ok(RespValue::Array(Some(result)))
+                members.truncate(n);
+                members
             }
             None => {
-                let members: Vec<String> = set.iter().cloned().collect();
-                let chosen = members.choose(&mut rng).unwrap().clone();
-                set.remove(&chosen);
-                if set.is_empty() {
-                    store.remove(&key);
-                }
-                Ok(RespValue::BulkString(Some(chosen.into_bytes())))
+                let members: Vec<&Vec<u8>> = set.iter().collect();
+                let chosen = (*members.choose(&mut rng).unwrap()).clone();
+                vec![chosen]
             }
+        };
+        for m in &popped {
+            set.remove(m);
+        }
+        if set.is_empty() {
+            store.remove(&key);
+        }
+
+        match count {
+            Some(_) => Ok(bulk_members(popped)),
+            None => Ok(popped
+                .into_iter()
+                .next()
+                .map_or(RespValue::BulkString(None), bulk)),
         }
     }
 }
@@ -379,22 +344,25 @@ impl CommandHandler for SRandMemberCommand {
             ));
         }
 
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
 
         let count = if args.len() == 2 {
-            match extract_string(&args[1]) {
-                Some(s) => match s.parse::<i64>() {
-                    Ok(n) => Some(n),
-                    Err(_) => {
+            match &args[1] {
+                RespValue::BulkString(Some(bytes)) => match parse_i64(bytes) {
+                    Some(i64::MIN) => {
+                        return Ok(RespValue::Error("ERR value is out of range".to_string()))
+                    }
+                    Some(n) => Some(n),
+                    None => {
                         return Ok(RespValue::Error(
                             "ERR value is not an integer or out of range".to_string(),
                         ))
                     }
                 },
-                None => return Ok(RespValue::Error("ERR invalid count".to_string())),
+                _ => return Ok(RespValue::Error("ERR invalid count".to_string())),
             }
         } else {
             None
@@ -403,8 +371,8 @@ impl CommandHandler for SRandMemberCommand {
         let store = self.store.sets.read().await;
 
         let set = match store.get(&key) {
-            Some(s) => s,
-            None => {
+            Some(s) if !s.is_empty() => s,
+            _ => {
                 return if count.is_some() {
                     Ok(RespValue::Array(Some(vec![])))
                 } else {
@@ -413,44 +381,30 @@ impl CommandHandler for SRandMemberCommand {
             }
         };
 
-        if set.is_empty() {
-            return if count.is_some() {
-                Ok(RespValue::Array(Some(vec![])))
-            } else {
-                Ok(RespValue::BulkString(None))
-            };
-        }
-
         use rand::seq::SliceRandom;
         let mut rng = rand::thread_rng();
-        let members: Vec<String> = set.iter().cloned().collect();
+        let mut members: Vec<&Vec<u8>> = set.iter().collect();
 
         match count {
             Some(n) if n < 0 => {
                 // Negative count: allow duplicates, return abs(n) elements
-                let abs_n = n.unsigned_abs() as usize;
-                let mut result = Vec::with_capacity(abs_n);
+                let abs_n = count_to_usize(n.unsigned_abs());
+                let mut result = Vec::new();
                 for _ in 0..abs_n {
-                    let chosen = members.choose(&mut rng).unwrap().clone();
-                    result.push(RespValue::BulkString(Some(chosen.into_bytes())));
+                    let chosen = *members.choose(&mut rng).unwrap();
+                    result.push(bulk(chosen.clone()));
                 }
                 Ok(RespValue::Array(Some(result)))
             }
             Some(n) => {
                 // Positive count: unique elements, up to set size
-                let n = n as usize;
-                let take = n.min(members.len());
-                let mut shuffled = members.clone();
-                shuffled.shuffle(&mut rng);
-                let result: Vec<RespValue> = shuffled[..take]
-                    .iter()
-                    .map(|s| RespValue::BulkString(Some(s.as_bytes().to_vec())))
-                    .collect();
-                Ok(RespValue::Array(Some(result)))
+                let take = count_to_usize(n.unsigned_abs()).min(members.len());
+                members.shuffle(&mut rng);
+                Ok(bulk_members(members[..take].iter().map(|m| (*m).clone())))
             }
             None => {
-                let chosen = members.choose(&mut rng).unwrap().clone();
-                Ok(RespValue::BulkString(Some(chosen.into_bytes())))
+                let chosen = *members.choose(&mut rng).unwrap();
+                Ok(bulk(chosen.clone()))
             }
         }
     }
@@ -478,17 +432,17 @@ impl CommandHandler for SMoveCommand {
             ));
         }
 
-        let source = match extract_string(&args[0]) {
+        let source = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid source key".to_string())),
         };
 
-        let dest = match extract_string(&args[1]) {
+        let dest = match arg_bytes(&args[1]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid destination key".to_string())),
         };
 
-        let member = match extract_string(&args[2]) {
+        let member = match arg_bytes(&args[2]) {
             Some(m) => m,
             None => return Ok(RespValue::Error("ERR invalid member".to_string())),
         };
@@ -511,13 +465,51 @@ impl CommandHandler for SMoveCommand {
         };
 
         if removed {
-            let dest_set = store.entry(dest).or_insert_with(HashSet::new);
-            dest_set.insert(member);
+            store.entry(dest).or_default().insert(member);
             Ok(RespValue::Integer(1))
         } else {
             Ok(RespValue::Integer(0))
         }
     }
+}
+
+fn collect_keys(args: &[RespValue]) -> Option<Vec<Vec<u8>>> {
+    args.iter().map(arg_bytes).collect()
+}
+
+fn intersect(sets: &HashMap<Vec<u8>, HashSet<Vec<u8>>>, keys: &[Vec<u8>]) -> HashSet<Vec<u8>> {
+    let empty_set = HashSet::new();
+    let mut result: Option<HashSet<Vec<u8>>> = None;
+    for key in keys {
+        let set = sets.get(key).unwrap_or(&empty_set);
+        result = Some(match result {
+            Some(acc) => acc.intersection(set).cloned().collect(),
+            None => set.clone(),
+        });
+        if result.as_ref().is_some_and(|r| r.is_empty()) {
+            break;
+        }
+    }
+    result.unwrap_or_default()
+}
+
+fn union(sets: &HashMap<Vec<u8>, HashSet<Vec<u8>>>, keys: &[Vec<u8>]) -> HashSet<Vec<u8>> {
+    let mut result = HashSet::new();
+    for set in keys.iter().filter_map(|k| sets.get(k)) {
+        result.extend(set.iter().cloned());
+    }
+    result
+}
+
+fn difference(sets: &HashMap<Vec<u8>, HashSet<Vec<u8>>>, keys: &[Vec<u8>]) -> HashSet<Vec<u8>> {
+    let mut result = sets.get(&keys[0]).cloned().unwrap_or_default();
+    for set in keys.iter().skip(1).filter_map(|k| sets.get(k)) {
+        if result.is_empty() {
+            break;
+        }
+        result.retain(|m| !set.contains(m));
+    }
+    result
 }
 
 // ─── SINTER ─────────────────────────────────────────────────────────────────
@@ -542,35 +534,13 @@ impl CommandHandler for SInterCommand {
             ));
         }
 
-        let keys: Vec<String> = args
-            .iter()
-            .map(extract_string)
-            .collect::<Option<Vec<_>>>()
-            .unwrap_or_default();
-
-        if keys.len() != args.len() {
-            return Ok(RespValue::Error("ERR invalid key".to_string()));
-        }
+        let keys = match collect_keys(&args) {
+            Some(k) => k,
+            None => return Ok(RespValue::Error("ERR invalid key".to_string())),
+        };
 
         let store = self.store.sets.read().await;
-        let empty_set = HashSet::new();
-
-        let mut result: Option<HashSet<String>> = None;
-        for key in &keys {
-            let set = store.get(key).unwrap_or(&empty_set);
-            result = Some(match result {
-                Some(acc) => acc.intersection(set).cloned().collect(),
-                None => set.clone(),
-            });
-        }
-
-        let result_set = result.unwrap_or_default();
-        let members: Vec<RespValue> = result_set
-            .into_iter()
-            .map(|s| RespValue::BulkString(Some(s.into_bytes())))
-            .collect();
-
-        Ok(RespValue::Array(Some(members)))
+        Ok(bulk_members(intersect(&store, &keys)))
     }
 }
 
@@ -596,33 +566,13 @@ impl CommandHandler for SUnionCommand {
             ));
         }
 
-        let keys: Vec<String> = args
-            .iter()
-            .map(extract_string)
-            .collect::<Option<Vec<_>>>()
-            .unwrap_or_default();
-
-        if keys.len() != args.len() {
-            return Ok(RespValue::Error("ERR invalid key".to_string()));
-        }
+        let keys = match collect_keys(&args) {
+            Some(k) => k,
+            None => return Ok(RespValue::Error("ERR invalid key".to_string())),
+        };
 
         let store = self.store.sets.read().await;
-        let empty_set = HashSet::new();
-
-        let mut result = HashSet::new();
-        for key in &keys {
-            let set = store.get(key).unwrap_or(&empty_set);
-            for member in set {
-                result.insert(member.clone());
-            }
-        }
-
-        let members: Vec<RespValue> = result
-            .into_iter()
-            .map(|s| RespValue::BulkString(Some(s.into_bytes())))
-            .collect();
-
-        Ok(RespValue::Array(Some(members)))
+        Ok(bulk_members(union(&store, &keys)))
     }
 }
 
@@ -648,34 +598,40 @@ impl CommandHandler for SDiffCommand {
             ));
         }
 
-        let keys: Vec<String> = args
-            .iter()
-            .map(extract_string)
-            .collect::<Option<Vec<_>>>()
-            .unwrap_or_default();
-
-        if keys.len() != args.len() {
-            return Ok(RespValue::Error("ERR invalid key".to_string()));
-        }
+        let keys = match collect_keys(&args) {
+            Some(k) => k,
+            None => return Ok(RespValue::Error("ERR invalid key".to_string())),
+        };
 
         let store = self.store.sets.read().await;
-        let empty_set = HashSet::new();
-
-        let first_set = store.get(&keys[0]).unwrap_or(&empty_set).clone();
-        let mut result = first_set;
-
-        for key in keys.iter().skip(1) {
-            let set = store.get(key).unwrap_or(&empty_set);
-            result = result.difference(set).cloned().collect();
-        }
-
-        let members: Vec<RespValue> = result
-            .into_iter()
-            .map(|s| RespValue::BulkString(Some(s.into_bytes())))
-            .collect();
-
-        Ok(RespValue::Array(Some(members)))
+        Ok(bulk_members(difference(&store, &keys)))
     }
+}
+
+type SetOp = fn(&HashMap<Vec<u8>, HashSet<Vec<u8>>>, &[Vec<u8>]) -> HashSet<Vec<u8>>;
+
+async fn store_set_op(store: &DataStore, args: &[RespValue], op: SetOp) -> RespValue {
+    let dest = match arg_bytes(&args[0]) {
+        Some(k) => k,
+        None => return RespValue::Error("ERR invalid destination key".to_string()),
+    };
+
+    let keys = match collect_keys(&args[1..]) {
+        Some(k) => k,
+        None => return RespValue::Error("ERR invalid key".to_string()),
+    };
+
+    let mut sets = store.sets.write().await;
+    let result = op(&sets, &keys);
+    let count = result.len() as i64;
+
+    if result.is_empty() {
+        sets.remove(&dest);
+    } else {
+        sets.insert(dest, result);
+    }
+
+    RespValue::Integer(count)
 }
 
 // ─── SINTERSTORE ────────────────────────────────────────────────────────────
@@ -700,43 +656,7 @@ impl CommandHandler for SInterStoreCommand {
             ));
         }
 
-        let dest = match extract_string(&args[0]) {
-            Some(k) => k,
-            None => return Ok(RespValue::Error("ERR invalid destination key".to_string())),
-        };
-
-        let keys: Vec<String> = args[1..]
-            .iter()
-            .map(extract_string)
-            .collect::<Option<Vec<_>>>()
-            .unwrap_or_default();
-
-        if keys.len() != args.len() - 1 {
-            return Ok(RespValue::Error("ERR invalid key".to_string()));
-        }
-
-        let mut store = self.store.sets.write().await;
-        let empty_set = HashSet::new();
-
-        let mut result: Option<HashSet<String>> = None;
-        for key in &keys {
-            let set = store.get(key).unwrap_or(&empty_set);
-            result = Some(match result {
-                Some(acc) => acc.intersection(set).cloned().collect(),
-                None => set.clone(),
-            });
-        }
-
-        let result_set = result.unwrap_or_default();
-        let count = result_set.len() as i64;
-
-        if result_set.is_empty() {
-            store.remove(&dest);
-        } else {
-            store.insert(dest, result_set);
-        }
-
-        Ok(RespValue::Integer(count))
+        Ok(store_set_op(&self.store, &args, intersect).await)
     }
 }
 
@@ -762,41 +682,7 @@ impl CommandHandler for SUnionStoreCommand {
             ));
         }
 
-        let dest = match extract_string(&args[0]) {
-            Some(k) => k,
-            None => return Ok(RespValue::Error("ERR invalid destination key".to_string())),
-        };
-
-        let keys: Vec<String> = args[1..]
-            .iter()
-            .map(extract_string)
-            .collect::<Option<Vec<_>>>()
-            .unwrap_or_default();
-
-        if keys.len() != args.len() - 1 {
-            return Ok(RespValue::Error("ERR invalid key".to_string()));
-        }
-
-        let mut store = self.store.sets.write().await;
-        let empty_set = HashSet::new();
-
-        let mut result = HashSet::new();
-        for key in &keys {
-            let set = store.get(key).unwrap_or(&empty_set);
-            for member in set {
-                result.insert(member.clone());
-            }
-        }
-
-        let count = result.len() as i64;
-
-        if result.is_empty() {
-            store.remove(&dest);
-        } else {
-            store.insert(dest, result);
-        }
-
-        Ok(RespValue::Integer(count))
+        Ok(store_set_op(&self.store, &args, union).await)
     }
 }
 
@@ -822,41 +708,7 @@ impl CommandHandler for SDiffStoreCommand {
             ));
         }
 
-        let dest = match extract_string(&args[0]) {
-            Some(k) => k,
-            None => return Ok(RespValue::Error("ERR invalid destination key".to_string())),
-        };
-
-        let keys: Vec<String> = args[1..]
-            .iter()
-            .map(extract_string)
-            .collect::<Option<Vec<_>>>()
-            .unwrap_or_default();
-
-        if keys.len() != args.len() - 1 {
-            return Ok(RespValue::Error("ERR invalid key".to_string()));
-        }
-
-        let mut store = self.store.sets.write().await;
-        let empty_set = HashSet::new();
-
-        let first_set = store.get(&keys[0]).unwrap_or(&empty_set).clone();
-        let mut result = first_set;
-
-        for key in keys.iter().skip(1) {
-            let set = store.get(key).unwrap_or(&empty_set);
-            result = result.difference(set).cloned().collect();
-        }
-
-        let count = result.len() as i64;
-
-        if result.is_empty() {
-            store.remove(&dest);
-        } else {
-            store.insert(dest, result);
-        }
-
-        Ok(RespValue::Integer(count))
+        Ok(store_set_op(&self.store, &args, difference).await)
     }
 }
 
@@ -883,12 +735,12 @@ impl CommandHandler for SScanCommand {
             ));
         }
 
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
 
-        let cursor = match extract_string(&args[1]) {
+        let cursor = match arg_str(&args[1]) {
             Some(s) => match s.parse::<usize>() {
                 Ok(c) => c,
                 Err(_) => return Ok(RespValue::Error("ERR invalid cursor".to_string())),
@@ -896,12 +748,12 @@ impl CommandHandler for SScanCommand {
             None => return Ok(RespValue::Error("ERR invalid cursor".to_string())),
         };
 
-        let mut pattern: Option<String> = None;
+        let mut pattern: Option<Vec<u8>> = None;
         let mut count: usize = 10;
 
         let mut i = 2;
         while i < args.len() {
-            let opt = match extract_string(&args[i]) {
+            let opt = match arg_str(&args[i]) {
                 Some(s) => s.to_uppercase(),
                 None => return Ok(RespValue::Error("ERR syntax error".to_string())),
             };
@@ -912,7 +764,7 @@ impl CommandHandler for SScanCommand {
                     if i >= args.len() {
                         return Ok(RespValue::Error("ERR syntax error".to_string()));
                     }
-                    pattern = extract_string(&args[i]);
+                    pattern = arg_bytes(&args[i]);
                     if pattern.is_none() {
                         return Ok(RespValue::Error("ERR syntax error".to_string()));
                     }
@@ -922,7 +774,7 @@ impl CommandHandler for SScanCommand {
                     if i >= args.len() {
                         return Ok(RespValue::Error("ERR syntax error".to_string()));
                     }
-                    match extract_string(&args[i]) {
+                    match arg_str(&args[i]) {
                         Some(s) => match s.parse::<usize>() {
                             Ok(c) if c > 0 => count = c,
                             _ => {
@@ -949,45 +801,35 @@ impl CommandHandler for SScanCommand {
             Some(s) => s,
             None => {
                 // Empty set: return cursor 0 and empty array
-                let cursor_val = RespValue::BulkString(Some(b"0".to_vec()));
+                let cursor_val = bulk(b"0".to_vec());
                 let members = RespValue::Array(Some(vec![]));
                 return Ok(RespValue::Array(Some(vec![cursor_val, members])));
             }
         };
 
-        // Collect all members into a sorted vec for deterministic iteration
-        let mut all_members: Vec<String> = set.iter().cloned().collect();
-        all_members.sort();
-
-        // Filter by pattern if provided
-        let filtered: Vec<String> = if let Some(ref pat) = pattern {
-            all_members
-                .into_iter()
-                .filter(|m| glob_match(pat, m))
-                .collect()
-        } else {
-            all_members
-        };
+        // Collect all members into a sorted vec for deterministic iteration,
+        // filtered by pattern if provided
+        let mut filtered: Vec<&Vec<u8>> = set
+            .iter()
+            .filter(|m| pattern.as_ref().is_none_or(|p| glob_match(p, m)))
+            .collect();
+        filtered.sort();
 
         let total = filtered.len();
 
         if total == 0 || cursor >= total {
-            let cursor_val = RespValue::BulkString(Some(b"0".to_vec()));
+            let cursor_val = bulk(b"0".to_vec());
             let members = RespValue::Array(Some(vec![]));
             return Ok(RespValue::Array(Some(vec![cursor_val, members])));
         }
 
-        let end = (cursor + count).min(total);
-        let batch: Vec<RespValue> = filtered[cursor..end]
-            .iter()
-            .map(|s| RespValue::BulkString(Some(s.as_bytes().to_vec())))
-            .collect();
+        let end = cursor.saturating_add(count).min(total);
+        let batch = bulk_members(filtered[cursor..end].iter().map(|m| (*m).clone()));
 
         let next_cursor = if end >= total { 0 } else { end };
-        let cursor_val = RespValue::BulkString(Some(next_cursor.to_string().into_bytes()));
-        let members = RespValue::Array(Some(batch));
+        let cursor_val = bulk(next_cursor.to_string().into_bytes());
 
-        Ok(RespValue::Array(Some(vec![cursor_val, members])))
+        Ok(RespValue::Array(Some(vec![cursor_val, batch])))
     }
 }
 
@@ -1013,7 +855,7 @@ impl CommandHandler for SMisMemberCommand {
             ));
         }
 
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
@@ -1024,15 +866,11 @@ impl CommandHandler for SMisMemberCommand {
 
         let mut results = Vec::with_capacity(args.len() - 1);
         for arg in args.iter().skip(1) {
-            match extract_string(arg) {
-                Some(member) => {
-                    results.push(RespValue::Integer(if set.contains(&member) {
-                        1
-                    } else {
-                        0
-                    }));
+            match arg {
+                RespValue::BulkString(Some(member)) => {
+                    results.push(RespValue::Integer(if set.contains(member) { 1 } else { 0 }));
                 }
-                None => return Ok(RespValue::Error("ERR invalid member".to_string())),
+                _ => return Ok(RespValue::Error("ERR invalid member".to_string())),
             }
         }
 
@@ -1063,7 +901,7 @@ impl CommandHandler for SInterCardCommand {
             ));
         }
 
-        let numkeys = match extract_string(&args[0]) {
+        let numkeys = match arg_str(&args[0]) {
             Some(s) => match s.parse::<usize>() {
                 Ok(n) if n > 0 => n,
                 _ => {
@@ -1079,27 +917,22 @@ impl CommandHandler for SInterCardCommand {
             }
         };
 
-        if args.len() < 1 + numkeys {
+        if numkeys > args.len() - 1 {
             return Ok(RespValue::Error(
                 "ERR Number of keys can't be greater than number of args".to_string(),
             ));
         }
 
-        let keys: Vec<String> = args[1..1 + numkeys]
-            .iter()
-            .map(extract_string)
-            .collect::<Option<Vec<_>>>()
-            .unwrap_or_default();
-
-        if keys.len() != numkeys {
-            return Ok(RespValue::Error("ERR invalid key".to_string()));
-        }
+        let keys = match collect_keys(&args[1..1 + numkeys]) {
+            Some(k) => k,
+            None => return Ok(RespValue::Error("ERR invalid key".to_string())),
+        };
 
         let mut limit: usize = 0; // 0 means no limit
 
         let mut i = 1 + numkeys;
         while i < args.len() {
-            let opt = match extract_string(&args[i]) {
+            let opt = match arg_str(&args[i]) {
                 Some(s) => s.to_uppercase(),
                 None => return Ok(RespValue::Error("ERR syntax error".to_string())),
             };
@@ -1109,7 +942,7 @@ impl CommandHandler for SInterCardCommand {
                 if i >= args.len() {
                     return Ok(RespValue::Error("ERR syntax error".to_string()));
                 }
-                match extract_string(&args[i]) {
+                match arg_str(&args[i]) {
                     Some(s) => match s.parse::<usize>() {
                         Ok(l) => limit = l,
                         Err(_) => {
@@ -1131,30 +964,12 @@ impl CommandHandler for SInterCardCommand {
         }
 
         let store = self.store.sets.read().await;
-        let empty_set = HashSet::new();
+        let count = intersect(&store, &keys).len();
 
-        let mut result: Option<HashSet<String>> = None;
-        for key in &keys {
-            let set = store.get(key).unwrap_or(&empty_set);
-            result = Some(match result {
-                Some(acc) => acc.intersection(set).cloned().collect(),
-                None => set.clone(),
-            });
-            // Early termination: if intersection is already empty, no need to continue
-            if let Some(ref r) = result {
-                if r.is_empty() {
-                    return Ok(RespValue::Integer(0));
-                }
-            }
-        }
-
-        let result_set = result.unwrap_or_default();
-        let count = result_set.len() as i64;
-
-        if limit > 0 && count > limit as i64 {
+        if limit > 0 && count > limit {
             Ok(RespValue::Integer(limit as i64))
         } else {
-            Ok(RespValue::Integer(count))
+            Ok(RespValue::Integer(count as i64))
         }
     }
 }
@@ -1903,5 +1718,222 @@ mod tests {
         // Invalid cursor
         let r = sscan.execute(vec![bulk("k"), bulk("abc")]).await.unwrap();
         assert!(matches!(r, RespValue::Error(_)));
+    }
+
+    fn raw(b: &[u8]) -> RespValue {
+        RespValue::BulkString(Some(b.to_vec()))
+    }
+
+    // 28. Binary keys and members round-trip unchanged
+    #[tokio::test]
+    async fn test_binary_members_roundtrip() {
+        let store = DataStore::new();
+        let sadd = SAddCommand::new(store.clone());
+        let smembers = SMembersCommand::new(store.clone());
+        let sismember = SIsMemberCommand::new(store.clone());
+
+        let key = b"k\xff\x00".as_slice();
+        let r = sadd
+            .execute(vec![raw(key), raw(b"\xff\xfe"), raw(b"\xff\xfd")])
+            .await
+            .unwrap();
+        assert_eq!(r, RespValue::Integer(2));
+
+        let r = smembers.execute(vec![raw(key)]).await.unwrap();
+        let mut got = match r {
+            RespValue::Array(Some(arr)) => arr,
+            other => panic!("expected Array, got {:?}", other),
+        };
+        got.sort_by_key(|v| format!("{:?}", v));
+        assert_eq!(got, vec![raw(b"\xff\xfd"), raw(b"\xff\xfe")]);
+
+        let r = sismember
+            .execute(vec![raw(key), raw(b"\xff\xfe")])
+            .await
+            .unwrap();
+        assert_eq!(r, RespValue::Integer(1));
+        // Lossy conversion would have made these two members collide
+        let r = sismember
+            .execute(vec![raw(key), raw("\u{fffd}\u{fffd}".as_bytes())])
+            .await
+            .unwrap();
+        assert_eq!(r, RespValue::Integer(0));
+    }
+
+    // 29. SSCAN MATCH works on raw bytes and handles pathological patterns
+    #[tokio::test]
+    async fn test_sscan_match_binary() {
+        let store = DataStore::new();
+        let sadd = SAddCommand::new(store.clone());
+        let sscan = SScanCommand::new(store.clone());
+
+        sadd.execute(vec![raw(b"s"), raw(b"\xffa"), raw(b"\xffb"), raw(b"za")])
+            .await
+            .unwrap();
+
+        let r = sscan
+            .execute(vec![raw(b"s"), bulk("0"), bulk("MATCH"), raw(b"\xff?")])
+            .await
+            .unwrap();
+        assert_eq!(
+            r,
+            RespValue::Array(Some(vec![
+                raw(b"0"),
+                RespValue::Array(Some(vec![raw(b"\xffa"), raw(b"\xffb")])),
+            ]))
+        );
+
+        let long = vec![b'a'; 200];
+        sadd.execute(vec![raw(b"s"), raw(&long)]).await.unwrap();
+        let pattern = [b"*a".repeat(30), b"b".to_vec()].concat();
+        let r = sscan
+            .execute(vec![raw(b"s"), bulk("0"), bulk("MATCH"), raw(&pattern)])
+            .await
+            .unwrap();
+        assert_eq!(
+            r,
+            RespValue::Array(Some(vec![raw(b"0"), RespValue::Array(Some(vec![]))]))
+        );
+    }
+
+    // 30. Sets that become empty are removed
+    #[tokio::test]
+    async fn test_empty_sets_are_removed() {
+        let store = DataStore::new();
+        let sadd = SAddCommand::new(store.clone());
+        let srem = SRemCommand::new(store.clone());
+        let spop = SPopCommand::new(store.clone());
+        let smove = SMoveCommand::new(store.clone());
+
+        sadd.execute(vec![bulk("a"), bulk("x")]).await.unwrap();
+        srem.execute(vec![bulk("a"), bulk("x")]).await.unwrap();
+        assert!(!store.sets.read().await.contains_key(b"a".as_slice()));
+
+        sadd.execute(vec![bulk("b"), bulk("x")]).await.unwrap();
+        spop.execute(vec![bulk("b")]).await.unwrap();
+        assert!(!store.sets.read().await.contains_key(b"b".as_slice()));
+
+        sadd.execute(vec![bulk("c"), bulk("x"), bulk("y")])
+            .await
+            .unwrap();
+        spop.execute(vec![bulk("c"), bulk("5")]).await.unwrap();
+        assert!(!store.sets.read().await.contains_key(b"c".as_slice()));
+
+        sadd.execute(vec![bulk("d"), bulk("x")]).await.unwrap();
+        let r = smove
+            .execute(vec![bulk("d"), bulk("e"), bulk("x")])
+            .await
+            .unwrap();
+        assert_eq!(r, RespValue::Integer(1));
+        let sets = store.sets.read().await;
+        assert!(!sets.contains_key(b"d".as_slice()));
+        assert!(sets[b"e".as_slice()].contains(b"x".as_slice()));
+    }
+
+    // 31. *STORE with an empty result deletes the destination
+    #[tokio::test]
+    async fn test_store_empty_result_deletes_destination() {
+        let store = DataStore::new();
+        let sadd = SAddCommand::new(store.clone());
+        let sinterstore = SInterStoreCommand::new(store.clone());
+        let sunionstore = SUnionStoreCommand::new(store.clone());
+        let sdiffstore = SDiffStoreCommand::new(store.clone());
+
+        sadd.execute(vec![bulk("s1"), bulk("a")]).await.unwrap();
+        sadd.execute(vec![bulk("s2"), bulk("b")]).await.unwrap();
+
+        sadd.execute(vec![bulk("dest"), bulk("old")]).await.unwrap();
+        let r = sinterstore
+            .execute(vec![bulk("dest"), bulk("s1"), bulk("s2")])
+            .await
+            .unwrap();
+        assert_eq!(r, RespValue::Integer(0));
+        assert!(!store.sets.read().await.contains_key(b"dest".as_slice()));
+
+        sadd.execute(vec![bulk("dest"), bulk("old")]).await.unwrap();
+        let r = sunionstore
+            .execute(vec![bulk("dest"), bulk("nokey")])
+            .await
+            .unwrap();
+        assert_eq!(r, RespValue::Integer(0));
+        assert!(!store.sets.read().await.contains_key(b"dest".as_slice()));
+
+        sadd.execute(vec![bulk("dest"), bulk("old")]).await.unwrap();
+        let r = sdiffstore
+            .execute(vec![bulk("dest"), bulk("s1"), bulk("s1")])
+            .await
+            .unwrap();
+        assert_eq!(r, RespValue::Integer(0));
+        assert!(!store.sets.read().await.contains_key(b"dest".as_slice()));
+
+        // Destination may also be one of the sources
+        let r = sdiffstore
+            .execute(vec![bulk("s1"), bulk("s1"), bulk("s2")])
+            .await
+            .unwrap();
+        assert_eq!(r, RespValue::Integer(1));
+    }
+
+    // 32. Extreme count arguments neither panic nor overflow
+    #[tokio::test]
+    async fn test_extreme_counts() {
+        let store = DataStore::new();
+        let sadd = SAddCommand::new(store.clone());
+        let spop = SPopCommand::new(store.clone());
+        let srandmember = SRandMemberCommand::new(store.clone());
+        let sscan = SScanCommand::new(store.clone());
+        let sintercard = SInterCardCommand::new(store.clone());
+
+        sadd.execute(vec![bulk("s"), bulk("a"), bulk("b"), bulk("c")])
+            .await
+            .unwrap();
+        let min = i64::MIN.to_string();
+        let max = i64::MAX.to_string();
+        let umax = u64::MAX.to_string();
+
+        let r = srandmember
+            .execute(vec![bulk("s"), bulk(&min)])
+            .await
+            .unwrap();
+        assert!(matches!(r, RespValue::Error(_)));
+        let r = srandmember
+            .execute(vec![bulk("s"), bulk(&max)])
+            .await
+            .unwrap();
+        assert!(matches!(r, RespValue::Array(Some(ref a)) if a.len() == 3));
+
+        let r = spop.execute(vec![bulk("s"), bulk(&min)]).await.unwrap();
+        assert!(matches!(r, RespValue::Error(_)));
+
+        let r = sscan
+            .execute(vec![bulk("s"), bulk("1"), bulk("COUNT"), bulk(&umax)])
+            .await
+            .unwrap();
+        assert!(matches!(r, RespValue::Array(Some(ref a)) if a[0] == raw(b"0")));
+        let r = sscan
+            .execute(vec![bulk("s"), bulk("0"), bulk("COUNT"), bulk(&min)])
+            .await
+            .unwrap();
+        assert!(matches!(r, RespValue::Error(_)));
+
+        let r = sintercard
+            .execute(vec![bulk("1"), bulk("s"), bulk("LIMIT"), bulk(&min)])
+            .await
+            .unwrap();
+        assert!(matches!(r, RespValue::Error(_)));
+        let r = sintercard
+            .execute(vec![bulk("1"), bulk("s"), bulk("LIMIT"), bulk(&umax)])
+            .await
+            .unwrap();
+        assert_eq!(r, RespValue::Integer(3));
+        let r = sintercard
+            .execute(vec![bulk(&umax), bulk("s")])
+            .await
+            .unwrap();
+        assert!(matches!(r, RespValue::Error(_)));
+
+        let r = spop.execute(vec![bulk("s"), bulk(&max)]).await.unwrap();
+        assert!(matches!(r, RespValue::Array(Some(ref a)) if a.len() == 3));
+        assert!(!store.sets.read().await.contains_key(b"s".as_slice()));
     }
 }

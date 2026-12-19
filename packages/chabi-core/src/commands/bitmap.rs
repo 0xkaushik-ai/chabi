@@ -1,14 +1,20 @@
-use crate::commands::CommandHandler;
+use crate::commands::{arg_bytes, arg_str, CommandHandler};
 use crate::resp::RespValue;
 use crate::storage::DataStore;
 use crate::Result;
 use async_trait::async_trait;
 
-fn extract_string(val: &RespValue) -> Option<String> {
-    match val {
-        RespValue::BulkString(Some(bytes)) => Some(String::from_utf8_lossy(bytes).to_string()),
-        _ => None,
-    }
+const MAX_BIT_OFFSET: u64 = u32::MAX as u64;
+
+fn parse_bit_offset(val: &RespValue) -> Option<usize> {
+    arg_str(val)
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&v| v <= MAX_BIT_OFFSET)
+        .map(|v| v as usize)
+}
+
+fn offset_error() -> RespValue {
+    RespValue::Error("ERR bit offset is not an integer or out of range".to_string())
 }
 
 // --- SETBIT ---
@@ -32,19 +38,15 @@ impl CommandHandler for SetBitCommand {
                 "ERR wrong number of arguments for 'setbit' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let offset: usize = match extract_string(&args[1]).and_then(|s| s.parse().ok()) {
+        let offset = match parse_bit_offset(&args[1]) {
             Some(v) => v,
-            None => {
-                return Ok(RespValue::Error(
-                    "ERR bit offset is not an integer or out of range".to_string(),
-                ))
-            }
+            None => return Ok(offset_error()),
         };
-        let bit: u8 = match extract_string(&args[2]).and_then(|s| s.parse().ok()) {
+        let bit: u8 = match arg_str(&args[2]).and_then(|s| s.parse().ok()) {
             Some(v) if v <= 1 => v,
             _ => {
                 return Ok(RespValue::Error(
@@ -56,8 +58,8 @@ impl CommandHandler for SetBitCommand {
         let byte_idx = offset / 8;
         let bit_idx = 7 - (offset % 8);
 
-        let mut store = self.store.bitmaps.write().await;
-        let bytes = store.entry(key).or_insert_with(Vec::new);
+        let mut store = self.store.strings.write().await;
+        let bytes = store.entry(key).or_default();
         if bytes.len() <= byte_idx {
             bytes.resize(byte_idx + 1, 0);
         }
@@ -92,35 +94,24 @@ impl CommandHandler for GetBitCommand {
                 "ERR wrong number of arguments for 'getbit' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let offset: usize = match extract_string(&args[1]).and_then(|s| s.parse().ok()) {
+        let offset = match parse_bit_offset(&args[1]) {
             Some(v) => v,
-            None => {
-                return Ok(RespValue::Error(
-                    "ERR bit offset is not an integer or out of range".to_string(),
-                ))
-            }
+            None => return Ok(offset_error()),
         };
 
         let byte_idx = offset / 8;
         let bit_idx = 7 - (offset % 8);
 
-        let store = self.store.bitmaps.read().await;
-        match store.get(&key) {
-            Some(bytes) => {
-                if byte_idx >= bytes.len() {
-                    Ok(RespValue::Integer(0))
-                } else {
-                    Ok(RespValue::Integer(
-                        ((bytes[byte_idx] >> bit_idx) & 1) as i64,
-                    ))
-                }
-            }
-            None => Ok(RespValue::Integer(0)),
-        }
+        let store = self.store.strings.read().await;
+        let bit = store
+            .get(&key)
+            .and_then(|bytes| bytes.get(byte_idx))
+            .map_or(0, |b| (b >> bit_idx) & 1);
+        Ok(RespValue::Integer(bit as i64))
     }
 }
 
@@ -145,25 +136,21 @@ impl CommandHandler for BitCountCommand {
                 "ERR wrong number of arguments for 'bitcount' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
 
-        let store = self.store.bitmaps.read().await;
+        let store = self.store.strings.read().await;
         let bytes = match store.get(&key) {
-            Some(val) => val.clone(),
+            Some(val) => val,
             None => return Ok(RespValue::Integer(0)),
         };
 
         let (start, end) = if args.len() >= 3 {
             let len = bytes.len() as i64;
-            let s: i64 = extract_string(&args[1])
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            let e: i64 = extract_string(&args[2])
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(-1);
+            let s: i64 = arg_str(&args[1]).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let e: i64 = arg_str(&args[2]).and_then(|s| s.parse().ok()).unwrap_or(-1);
             let s = if s < 0 { (len + s).max(0) } else { s.min(len) } as usize;
             let e = if e < 0 {
                 (len + e).max(0)
@@ -179,7 +166,10 @@ impl CommandHandler for BitCountCommand {
             return Ok(RespValue::Integer(0));
         }
 
-        let count: u32 = bytes[start..=end].iter().map(|b| b.count_ones()).sum();
+        let count: u64 = bytes[start..=end]
+            .iter()
+            .map(|b| u64::from(b.count_ones()))
+            .sum();
         Ok(RespValue::Integer(count as i64))
     }
 }
@@ -205,11 +195,11 @@ impl CommandHandler for BitPosCommand {
                 "ERR wrong number of arguments for 'bitpos' command".to_string(),
             ));
         }
-        let key = match extract_string(&args[0]) {
+        let key = match arg_bytes(&args[0]) {
             Some(k) => k,
             None => return Ok(RespValue::Error("ERR invalid key".to_string())),
         };
-        let bit: u8 = match extract_string(&args[1]).and_then(|s| s.parse().ok()) {
+        let bit: u8 = match arg_str(&args[1]).and_then(|s| s.parse().ok()) {
             Some(v) if v <= 1 => v,
             _ => {
                 return Ok(RespValue::Error(
@@ -218,9 +208,9 @@ impl CommandHandler for BitPosCommand {
             }
         };
 
-        let store = self.store.bitmaps.read().await;
+        let store = self.store.strings.read().await;
         let bytes = match store.get(&key) {
-            Some(val) => val.clone(),
+            Some(val) => val,
             None => {
                 return Ok(RespValue::Integer(if bit == 0 { 0 } else { -1 }));
             }
@@ -228,9 +218,7 @@ impl CommandHandler for BitPosCommand {
 
         let len = bytes.len() as i64;
         let start = if args.len() >= 3 {
-            let s: i64 = extract_string(&args[2])
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
+            let s: i64 = arg_str(&args[2]).and_then(|s| s.parse().ok()).unwrap_or(0);
             if s < 0 {
                 (len + s).max(0) as usize
             } else {
@@ -239,10 +227,9 @@ impl CommandHandler for BitPosCommand {
         } else {
             0
         };
-        let end = if args.len() >= 4 {
-            let e: i64 = extract_string(&args[3])
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(-1);
+        let end_given = args.len() >= 4;
+        let end = if end_given {
+            let e: i64 = arg_str(&args[3]).and_then(|s| s.parse().ok()).unwrap_or(-1);
             if e < 0 {
                 (len + e).max(0) as usize
             } else {
@@ -265,6 +252,10 @@ impl CommandHandler for BitPosCommand {
                     return Ok(RespValue::Integer(pos as i64));
                 }
             }
+        }
+        // Without an explicit end, the value is treated as padded with zero bits.
+        if bit == 0 && !end_given {
+            return Ok(RespValue::Integer((end as i64 + 1) * 8));
         }
         Ok(RespValue::Integer(-1))
     }
@@ -401,5 +392,118 @@ mod tests {
         let cmd = SetBitCommand::new(store);
         let r = cmd.execute(vec![bulk("k"), bulk("0")]).await.unwrap();
         assert!(matches!(r, RespValue::Error(_)));
+    }
+
+    fn raw(b: &[u8]) -> RespValue {
+        RespValue::BulkString(Some(b.to_vec()))
+    }
+
+    #[tokio::test]
+    async fn test_setbit_on_string_value() {
+        let store = DataStore::new();
+        store
+            .strings
+            .write()
+            .await
+            .insert(b"k".to_vec(), vec![0xff, 0x00]);
+        let setbit = SetBitCommand::new(store.clone());
+        let getbit = GetBitCommand::new(store.clone());
+        // Clear bit 0 of 0xff -> 0x7f
+        let r = setbit
+            .execute(vec![bulk("k"), bulk("0"), bulk("0")])
+            .await
+            .unwrap();
+        assert_eq!(r, RespValue::Integer(1));
+        let r = getbit.execute(vec![bulk("k"), bulk("1")]).await.unwrap();
+        assert_eq!(r, RespValue::Integer(1));
+        // Past the end of the value -> 0
+        let r = getbit.execute(vec![bulk("k"), bulk("100")]).await.unwrap();
+        assert_eq!(r, RespValue::Integer(0));
+        assert_eq!(
+            store.strings.read().await.get(b"k".as_slice()),
+            Some(&vec![0x7f, 0x00])
+        );
+    }
+
+    #[tokio::test]
+    async fn test_setbit_grows_with_zero_bytes() {
+        let store = DataStore::new();
+        let setbit = SetBitCommand::new(store.clone());
+        setbit
+            .execute(vec![raw(b"\xff\xfe"), bulk("23"), bulk("1")])
+            .await
+            .unwrap();
+        assert_eq!(
+            store.strings.read().await.get(b"\xff\xfe".as_slice()),
+            Some(&vec![0x00, 0x00, 0x01])
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bit_offset_range() {
+        let store = DataStore::new();
+        let setbit = SetBitCommand::new(store.clone());
+        let getbit = GetBitCommand::new(store.clone());
+        let err = RespValue::Error("ERR bit offset is not an integer or out of range".to_string());
+        let r = setbit
+            .execute(vec![bulk("k"), bulk("4294967296"), bulk("1")])
+            .await
+            .unwrap();
+        assert_eq!(r, err);
+        let r = setbit
+            .execute(vec![bulk("k"), bulk("-1"), bulk("1")])
+            .await
+            .unwrap();
+        assert_eq!(r, err);
+        let r = getbit
+            .execute(vec![bulk("k"), bulk("4294967296")])
+            .await
+            .unwrap();
+        assert_eq!(r, err);
+        let r = getbit
+            .execute(vec![bulk("k"), bulk("4294967295")])
+            .await
+            .unwrap();
+        assert_eq!(r, RespValue::Integer(0));
+        assert!(store.strings.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_bitcount_bitpos_binary_value() {
+        let store = DataStore::new();
+        store
+            .strings
+            .write()
+            .await
+            .insert(b"k".to_vec(), vec![0xff, 0xf0, 0x00]);
+        let bitcount = BitCountCommand::new(store.clone());
+        let bitpos = BitPosCommand::new(store.clone());
+        let r = bitcount.execute(vec![bulk("k")]).await.unwrap();
+        assert_eq!(r, RespValue::Integer(12));
+        let r = bitpos.execute(vec![bulk("k"), bulk("0")]).await.unwrap();
+        assert_eq!(r, RespValue::Integer(12));
+        let r = bitpos
+            .execute(vec![bulk("k"), bulk("1"), bulk("2")])
+            .await
+            .unwrap();
+        assert_eq!(r, RespValue::Integer(-1));
+    }
+
+    #[tokio::test]
+    async fn test_bitpos_clear_bit_past_end() {
+        let store = DataStore::new();
+        store
+            .strings
+            .write()
+            .await
+            .insert(b"k".to_vec(), vec![0xff, 0xff]);
+        let bitpos = BitPosCommand::new(store.clone());
+        let r = bitpos.execute(vec![bulk("k"), bulk("0")]).await.unwrap();
+        assert_eq!(r, RespValue::Integer(16));
+        let r = bitpos
+            .execute(vec![bulk("k"), bulk("0"), bulk("0"), bulk("-1")])
+            .await
+            .unwrap();
+        assert_eq!(r, RespValue::Integer(-1));
     }
 }
