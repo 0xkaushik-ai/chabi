@@ -32,7 +32,7 @@ The background task periodically:
 
 The interval is controlled by:
 
-- `--snapshot_interval_secs`
+- `--snapshot-interval-secs`
 - or `SNAPSHOT_INTERVAL_SECS`
 
 ## `SAVE`
@@ -41,7 +41,14 @@ The interval is controlled by:
 
 It does **not** rely on the lightweight `SaveCommand` in `chabi-core`. The server intercepts `SAVE` in the Redis connection loop and immediately writes the current snapshot set to disk.
 
-Use it when you want an immediate snapshot flush before shutdown or inspection.
+Use it when you want an immediate snapshot flush before shutdown or inspection. `BGSAVE` writes the same snapshot from a background task and returns immediately.
+
+## What Is Stored
+
+- Keys and values are stored as raw bytes, so binary data round-trips exactly.
+- Bitmaps are ordinary string values and are saved with the strings.
+- Key expiry times are saved as Unix timestamps in milliseconds. Keys that expired while the server was down are dropped on load; keys already expired at save time are not written.
+- Snapshot files written by older versions (string-keyed tables, expiry in seconds) are still read. The next save rewrites the file in the current format.
 
 ## `BGSAVE`
 

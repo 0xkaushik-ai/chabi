@@ -5,7 +5,7 @@ description: The current HTTP endpoints and Prometheus metrics exposed by Chabi.
 
 ## HTTP Endpoints
 
-Chabi currently exposes three meaningful HTTP paths.
+Chabi currently exposes three meaningful HTTP paths. Requests are limited to an 8 KB header block and a 5 second read timeout.
 
 ### `GET /`
 
@@ -21,7 +21,15 @@ Returns Prometheus text format from the Redis server state.
 
 ### `GET /snapshot`
 
-Returns the current snapshot representation as JSON keyed by database index.
+Disabled unless `HTTP_SNAPSHOT_TOKEN` (or `--http-snapshot-token`) is set, because it returns every key and value. When enabled, send the token as a bearer token:
+
+```bash
+curl -H "Authorization: Bearer $HTTP_SNAPSHOT_TOKEN" http://127.0.0.1:8080/snapshot | jq
+```
+
+The response is JSON keyed by database index. Keys and values are shown as UTF-8 text (invalid bytes are replaced), sorted sets as `[member, score]` pairs, HyperLogLogs as their size in bytes, and `expirations_epoch_ms` as Unix timestamps in milliseconds. It is meant for inspection; the `chabi.kdb` snapshot file is the binary-safe backup.
+
+Only one snapshot request runs at a time; concurrent requests get `429`.
 
 ## Metrics
 
@@ -43,7 +51,7 @@ The current Prometheus payload includes:
 ```bash
 curl http://127.0.0.1:8080/
 curl http://127.0.0.1:8080/metrics
-curl http://127.0.0.1:8080/snapshot | jq
+curl -H "Authorization: Bearer $HTTP_SNAPSHOT_TOKEN" http://127.0.0.1:8080/snapshot | jq
 ```
 
 ## What Is Not Exposed Over HTTP

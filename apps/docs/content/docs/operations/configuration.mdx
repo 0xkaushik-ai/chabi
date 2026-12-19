@@ -34,6 +34,17 @@ For containers, set this to `0.0.0.0`.
 - Default: `60`
 - Used when `--snapshot-interval-secs` is left at its default value
 
+### `REQUIREPASS`
+
+- Default: unset (no authentication)
+- When set, clients must run `AUTH <password>` (or `AUTH default <password>`) before any other command; other commands get `NOAUTH Authentication required.`
+- Set this whenever the port is reachable from other machines, for example with `BIND_HOST=0.0.0.0`
+
+### `HTTP_SNAPSHOT_TOKEN`
+
+- Default: unset, which disables `GET /snapshot` (it returns `404`)
+- When set, `GET /snapshot` requires `Authorization: Bearer <token>`
+
 ## CLI Flags
 
 The current binary exposes:
@@ -45,10 +56,12 @@ chabi-server --help
 Important flags:
 
 - `--debug`
-- `--snapshot_path <PATH>`
-- `--snapshot_interval_secs <SECONDS>`
+- `--snapshot-path <PATH>`
+- `--snapshot-interval-secs <SECONDS>`
+- `--requirepass <PASSWORD>`
+- `--http-snapshot-token <TOKEN>`
 
-CLI args override environment variables for snapshot configuration.
+CLI args override the matching environment variables.
 
 ## Typical Local Run
 
@@ -69,4 +82,5 @@ REDIS_PORT=6379
 HTTP_PORT=8080
 SNAPSHOT_PATH=/data
 SNAPSHOT_INTERVAL_SECS=60
+REQUIREPASS=change-me
 ```
