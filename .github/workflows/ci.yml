@@ -9,6 +9,8 @@ on:
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
+    env:
+      HTTP_SNAPSHOT_TOKEN: ci-snapshot-token
     steps:
       - name: Checkout
         uses: actions/checkout@v4
